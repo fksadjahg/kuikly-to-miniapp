@@ -1,0 +1,68 @@
+{
+  "description": "Kuikly/WG/Taro-framework symbols that may be auto-dispositioned as supporting/noise so large-page Gate A is not blocked by foundation noise.",
+  "framework_components": [
+    "View", "Text", "Image", "Input", "TextArea", "Button", "Switch", "CheckBox",
+    "Slider", "Video", "Canvas", "List", "Scroller", "Hover", "Refresh", "FooterRefresh",
+    "PageList", "SliderPage", "Tabs", "Modal", "AlertDialog", "ActionSheet", "Blur", "Mask",
+    "ActivityIndicator", "RichText", "Span", "ImageSpan", "PlaceholderSpan", "Spacer",
+    "SafeAreaContainer", "DialogContainer", "NavBar", "NavBarActionButton", "WGButton",
+    "WGImage", "WGSwitch", "WGColor", "WGFont", "Icon", "Tag", "Badge", "Link", "Loading",
+    "Search", "Toast", "SnackBar", "Result", "Cell", "Footer", "Form", "InputSimple",
+    "InputText", "InputNumber", "Counter", "PopOver", "PopViewSelect", "ModalFrame",
+    "ModalFrameX", "Dialog", "ActionBar", "TabBar", "SegmentControl", "Breadcrumb",
+    "SideBar", "ActionArea", "Stepper", "RenderList", "WaterFallList", "PAG", "APNG", "Push"
+  ],
+  "framework_modules": [
+    "RouterModule", "NotifyModule", "NetworkModule", "MemoryCacheModule",
+    "SharedPreferencesModule", "CodecModule", "CalendarModule", "FileModule",
+    "SnapshotModule", "PerformanceModule", "BridgeModule"
+  ],
+  "kotlin_stdlib_noise": [
+    "String", "Int", "Long", "Float", "Double", "Boolean", "List", "Map", "Set",
+    "Pair", "Unit", "Any", "JSONObject", "JSONArray", "ViewBuilder", "Color",
+    "Animation", "PagerScope", "ComposeView", "ComposeAttr", "ComposeEvent",
+    "DeclarativeBaseView", "BasePager", "Pager",
+    "GlobalFunctions", "GlobalScope", "JsonElement", "JsonObject",
+    "LoadResolutionParams", "SpringAnimation", "WegoKeyboardN9_Medium"
+  ],
+  "noise_name_patterns": [
+    "^effective_",
+    "^apply_background",
+    "^apply_container",
+    "^apply_style",
+    "^case_",
+    "^compute_.*width$",
+    "^compute_.*height$",
+    "^compute_.*padding$",
+    "^compute_.*radius$",
+    "^limit_max_width$",
+    "^anonymous_",
+    "^unknown$"
+  ],
+  "auto_disposition": {
+    "framework_components": {
+      "mapping_level": "direct",
+      "status": "accepted-difference",
+      "disposition": "framework-primitive; map via mapping-rules.md basic component matrix",
+      "delivery_tier": "supporting"
+    },
+    "framework_modules": {
+      "mapping_level": "project-adapter",
+      "status": "accepted-difference",
+      "disposition": "framework module; resolve per mapping-rules Module matrix",
+      "delivery_tier": "supporting"
+    },
+    "kotlin_stdlib_noise": {
+      "mapping_level": "unsupported",
+      "status": "accepted-difference",
+      "disposition": "language/runtime primitive; not a business capability",
+      "delivery_tier": "noise"
+    },
+    "noise_name_patterns": {
+      "mapping_level": "unsupported",
+      "status": "accepted-difference",
+      "disposition": "foundation/style noise; not in required delivery set",
+      "delivery_tier": "noise"
+    }
+  }
+}

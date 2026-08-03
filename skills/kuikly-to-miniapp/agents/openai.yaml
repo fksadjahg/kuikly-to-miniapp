@@ -1,0 +1,4 @@
+interface:
+  display_name: "Kuikly To Miniapp"
+  short_description: "Convert Kuikly to Taro with supervised repair"
+  default_prompt: "Use $kuikly-to-miniapp to convert this Kuikly page or component through the supervised task graph, automatic diagnostics and repair loop, strict parity gates, build/runtime validation, and Chinese acceptance report."

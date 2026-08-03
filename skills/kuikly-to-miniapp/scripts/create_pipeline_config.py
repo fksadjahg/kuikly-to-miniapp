@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Create and optionally run the complete eight-stage Kuikly conversion pipeline."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_MINIAPP = Path("/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro")
+DEFAULT_KUIKLY = Path("/Users/tangli/Desktop/wgcode/kuikly")
+
+
+def write_json(path: Path, value: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def slug_for(source: Path) -> str:
+    value = re.sub(r"(Page|View)$", "", source.stem)
+    value = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", value)
+    return re.sub(r"[^a-zA-Z0-9]+", "_", value).strip("_").lower()
+
+
+def infer_package(source: Path, miniapp: Path) -> str:
+    parts = [part.lower() for part in source.parts]
+    features = parts[parts.index("features") + 1] if "features" in parts and parts.index("features") + 1 < len(parts) else ""
+    candidates = []
+    app_text = (miniapp / "src" / "app.jsx").read_text(encoding="utf-8")
+    for directory in (miniapp / "src").glob("package-*"):
+        if not directory.is_dir() or f"root: '{directory.name}'" not in app_text:
+            continue
+        score = 0
+        token = directory.name.removeprefix("package-")
+        if features and (features == token or features in token or token in features):
+            score += 10
+        if (directory / "pages" / slug_for(source)).exists():
+            score += 20
+        candidates.append((score, directory.name))
+    winners = sorted(candidates, reverse=True)
+    if winners and winners[0][0] > 0 and (len(winners) == 1 or winners[0][0] > winners[1][0]):
+        return winners[0][1]
+    raise SystemExit(
+        "cannot determine a unique registered subpackage from the Kotlin path; pass --package-root"
+    )
+
+
+def run(*argv: str, cwd: Path | None = None, allow_blocked: bool = False) -> None:
+    result = subprocess.run(list(argv), cwd=cwd, check=False)
+    if result.returncode and not (allow_blocked and result.returncode == 2):
+        raise SystemExit(result.returncode)
+
+
+def execute_stage(stage: str, meta_path: Path) -> None:
+    meta = read_json(meta_path)
+    source = meta["source"]
+    miniapp = Path(meta["miniapp_root"])
+    work = Path(meta["work_dir"])
+    target = Path(meta["target"])
+    analysis = work / "source-analysis.refined.json"
+    mapping = work / "mapping-inventory.resolved.json"
+    interactions = work / "interaction-contracts.resolved.json"
+    inventory = work / "component-inventory.json"
+    plan = work / "conversion-plan.json"
+    compiled = Path(meta["compiled_target"])
+
+    if stage == "prepare":
+        run(
+            sys.executable, str(SCRIPT_DIR / "prepare_conversion.py"), source,
+            "--kuikly-root", meta["kuikly_root"], "--miniapp-root", str(miniapp),
+            "--package-root", meta["package_root"], "--slug", meta["slug"],
+            "--target", str(target), "--work-dir", str(work), "--auto-escalate",
+        )
+    elif stage == "gate-ab":
+        run(
+            sys.executable, str(SCRIPT_DIR / "refine_source_analysis.py"),
+            "--source-analysis", str(work / "source-analysis.json"),
+            "--collector-analysis", str(work / "analysis.json"), "--output", str(analysis),
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "conversion_supervisor.py"),
+            "plan", "--work-dir", str(work), "--target", str(target),
+        )
+        task_graph = read_json(work / "task-graph.json")
+        pending_tasks = [
+            item for item in task_graph.get("tasks") or []
+            if item.get("status") != "merged"
+        ]
+        if task_graph.get("should_split") and pending_tasks:
+            print(json.dumps({
+                "status": "waiting-codex",
+                "reason": "Gate A passed; planning tasks must be executed and merged before Gate B",
+                "task_graph": str(work / "task-graph.json"),
+                "pending_tasks": [item.get("id") for item in pending_tasks],
+            }, ensure_ascii=False))
+            raise SystemExit(2)
+        run(
+            sys.executable, str(SCRIPT_DIR / "resolve_conversion_plan.py"),
+            "--source-analysis", str(analysis), "--component-inventory", str(inventory),
+            "--miniapp-root", str(miniapp), "--package-root", meta["package_root"],
+            "--slug", meta["slug"], "--output", str(plan),
+            "--mapping-output", str(mapping), "--interactions-output", str(interactions),
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "enforce_generation_gates.py"),
+            "--stage", "generate", "--source-analysis", str(analysis),
+            "--collector-analysis", str(work / "analysis.json"), "--mapping", str(mapping),
+            "--interaction-contracts", str(interactions),
+            "--component-inventory", str(inventory), "--use-refined",
+            "--report-out", str(work / "gate-b.json"),
+        )
+    elif stage == "implementation":
+        if meta.get("mode") == "sync":
+            if not (target / "index.jsx").exists() and not (target / "index.js").exists():
+                raise SystemExit("sync target disappeared before implementation stage")
+            print(f"sync mode preserves existing target for evidence-based validation: {target}")
+        else:
+            plan_document = read_json(plan)
+            if plan_document.get("automation_status") != "ready":
+                print(json.dumps({
+                    "status": "waiting-codex",
+                    "reason": "approved plan contains contracts outside deterministic generator coverage",
+                    "implementation_queue": plan_document.get("implementation_queue") or [],
+                }, ensure_ascii=False))
+                raise SystemExit(2)
+            run(
+                sys.executable, str(SCRIPT_DIR / "generate_taro_from_ir.py"),
+                "--plan", str(plan), "--source-analysis", str(analysis), "--register-route",
+            )
+    elif stage == "pre-delivery":
+        run(
+            sys.executable, str(SCRIPT_DIR / "sync_mapping_evidence.py"),
+            "--mapping", str(mapping), "--target", str(target),
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "compare_component_coverage.py"),
+            "--inventory", str(inventory), "--mapping", str(mapping),
+            "--target", str(target), "--compiled-target", str(compiled),
+            "--output", str(work / "component-coverage.json"), "--strict",
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "validate_ui_source_target_matrix.py"),
+            "--source-analysis", str(analysis),
+            "--matrix", str(target / "ui-source-target-matrix.json"),
+            "--target", str(target), "--miniapp-root", str(miniapp),
+            "--output", str(work / "ui-matrix-validation.json"), "--strict",
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "validate_pre_delivery.py"),
+            "--miniapp-root", str(miniapp), "--target", str(target), "--no-eslint-fix",
+        )
+    elif stage == "runtime":
+        run(
+            sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
+            "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
+            "--runtime-unavailable",
+        )
+    elif stage == "gate-c":
+        run(
+            sys.executable, str(SCRIPT_DIR / "enforce_delivery_gates.py"),
+            "--source-analysis", str(analysis), "--mapping", str(mapping),
+            "--component-inventory", str(inventory),
+            "--component-coverage", str(work / "component-coverage.json"),
+            "--ui-matrix", str(target / "ui-source-target-matrix.json"),
+            "--interaction-contracts", str(interactions), "--miniapp-root", str(miniapp),
+            "--build-evidence", str(work / "build-evidence.json"),
+            "--runtime-results", str(work / "runtime-results.json"),
+            "--target", str(target), "--compiled-target", str(compiled),
+            "--report-out", str(work / "gate-c.json"), "--runtime-unavailable",
+        )
+    elif stage == "finalize":
+        selected_analysis = analysis if analysis.exists() else work / "source-analysis.json"
+        selected_mapping = mapping if mapping.exists() else work / "mapping-inventory.draft.json"
+        if not selected_analysis.exists():
+            write_json(selected_analysis, {
+                "analysis_status": "blocked",
+                "analysis_blockers": ["pipeline stopped before source analysis was produced"],
+                "source_coverage": {"complete_enough_to_claim_full_context": False},
+                "delivery": {"features": [], "summary": {"delivery_ready": False}},
+            })
+        if not selected_mapping.exists():
+            write_json(selected_mapping, {
+                "status": "blocked",
+                "mapping_inventory": [],
+                "blockers": ["pipeline stopped before Gate B mapping was produced"],
+            })
+        run(
+            sys.executable, str(SCRIPT_DIR / "finalize_conversion_report.py"),
+            "--source-analysis", str(selected_analysis), "--mapping", str(selected_mapping),
+            "--source", source, "--miniapp-root", str(miniapp),
+            "--target", str(target), "--compiled-target", str(compiled),
+            "--output-md", str(work / "conversion-report.md"),
+            "--strict",
+            allow_blocked=True,
+        )
+    else:
+        raise SystemExit(f"unsupported internal stage: {stage}")
+
+
+def execute_repair(repair: str, meta_path: Path) -> None:
+    meta = read_json(meta_path)
+    miniapp = Path(meta["miniapp_root"])
+    target = Path(meta["target"])
+    if repair == "eslint-safe-fix":
+        run(
+            sys.executable, str(SCRIPT_DIR / "validate_pre_delivery.py"),
+            "--miniapp-root", str(miniapp), "--target", str(target),
+        )
+        return
+    if repair == "taro2-render-scope":
+        run(
+            sys.executable, str(SCRIPT_DIR / "fix_taro2_render_scope.py"),
+            str(target),
+        )
+        return
+    raise SystemExit(f"unsupported deterministic repair: {repair}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", nargs="?")
+    parser.add_argument("--target")
+    parser.add_argument("--package-root")
+    parser.add_argument("--slug")
+    parser.add_argument("--miniapp-root", default=str(DEFAULT_MINIAPP))
+    parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY))
+    parser.add_argument("--work-dir")
+    parser.add_argument("--output")
+    parser.add_argument("--run", action="store_true")
+    parser.add_argument("--mode", choices=("auto", "create", "sync"), default="auto")
+    parser.add_argument("--execute-stage", choices=(
+        "prepare", "gate-ab", "implementation", "pre-delivery",
+        "runtime", "gate-c", "finalize",
+    ))
+    parser.add_argument(
+        "--execute-repair",
+        choices=("eslint-safe-fix", "taro2-render-scope"),
+    )
+    parser.add_argument("--meta")
+    args = parser.parse_args()
+
+    if args.execute_repair:
+        if not args.meta:
+            raise SystemExit("--execute-repair requires --meta")
+        execute_repair(args.execute_repair, Path(args.meta).resolve())
+        return
+    if args.execute_stage:
+        if not args.meta:
+            raise SystemExit("--execute-stage requires --meta")
+        execute_stage(args.execute_stage, Path(args.meta).resolve())
+        return
+    if not args.source:
+        raise SystemExit("source Kotlin path is required")
+    source = Path(args.source).resolve()
+    if not source.is_file() or source.suffix != ".kt":
+        raise SystemExit(f"source must be an existing Kotlin file: {source}")
+    miniapp = Path(args.miniapp_root).resolve()
+    page_slug = args.slug or slug_for(source)
+    package_root = args.package_root or infer_package(source, miniapp)
+    app_text = (miniapp / "src" / "app.jsx").read_text(encoding="utf-8")
+    if not (miniapp / "src" / package_root).is_dir() or f"root: '{package_root}'" not in app_text:
+        raise SystemExit(f"subpackage is not registered in src/app.jsx: {package_root}")
+    target = (
+        Path(args.target).resolve()
+        if args.target
+        else miniapp / "src" / package_root / "pages" / page_slug
+    )
+    expected = miniapp / "src" / package_root / "pages" / page_slug
+    if target != expected:
+        raise SystemExit(f"target path must equal locked page path: {expected}")
+    existing_target = any((target / name).exists() for name in ("index.jsx", "index.js", "index.tsx"))
+    mode = "sync" if args.mode == "auto" and existing_target else "create" if args.mode == "auto" else args.mode
+    if existing_target and mode == "create":
+        raise SystemExit(
+            f"resolved target already exists: {target}. Automatic create mode will not overwrite it; "
+            "invoke the skill in sync/audit mode so the existing implementation is compared and repaired."
+        )
+    if not existing_target and mode == "sync":
+        raise SystemExit(f"sync mode requires an existing target: {target}")
+    work = Path(args.work_dir).resolve() if args.work_dir else Path("/tmp/kuikly-to-miniapp") / page_slug
+    compiled = miniapp / "dist" / "weapp" / package_root / "pages" / page_slug
+    meta = {
+        "source": str(source), "miniapp_root": str(miniapp), "kuikly_root": str(Path(args.kuikly_root).resolve()),
+        "package_root": package_root, "slug": page_slug, "target": str(target),
+        "compiled_target": str(compiled), "work_dir": str(work), "mode": mode,
+    }
+    meta_path = work / "pipeline-meta.json"
+    write_json(meta_path, meta)
+    helper = str(Path(__file__).resolve())
+    stage = lambda name: [sys.executable, helper, "--execute-stage", name, "--meta", str(meta_path)]
+    repair = lambda name: [sys.executable, helper, "--execute-repair", name, "--meta", str(meta_path)]
+    config = {
+        "schema_version": 1,
+        "scope": "complete",
+        "work_dir": str(work),
+        "supervisor": {
+            "diagnostics": [
+                {
+                    "code": "TARO2_RENDER_SCOPE",
+                    "owner": "target-source",
+                    "summary": "renderXxx 中直接读取实例 props/state/Store，需提升为局部解构",
+                    "resume_from": "pre-delivery",
+                    "match": [
+                        "directly reads this\\.(?:props|state|pageStore)",
+                        "请先把 this\\.props 解构出来",
+                        "render.*this\\.props",
+                    ],
+                    "fixer": repair("taro2-render-scope"),
+                },
+                {
+                    "code": "ESLINT_SAFE_FIX_AVAILABLE",
+                    "owner": "target-source",
+                    "summary": "预交付检查命中项目锁定 ESLint 可安全修复的问题",
+                    "resume_from": "pre-delivery",
+                    "match": ["eslint", "react/no-", "quotes", "semi"],
+                    "fixer": repair("eslint-safe-fix"),
+                },
+                {
+                    "code": "BUILD_TARGET_ARTIFACT_MISSING",
+                    "owner": "build",
+                    "summary": "构建返回成功但锁定页面产物或路由缺失",
+                    "resume_from": "build",
+                    "match": ["build-zero-without-target-artifacts", "compiled-artifact-missing"],
+                },
+            ]
+        },
+        "target_lock": {
+            "miniapp_root": str(miniapp), "package_root": package_root, "page_slug": page_slug,
+            "source_dir": str(target), "route": f"{package_root}/pages/{page_slug}/index",
+            "compiled_dir": str(compiled),
+        },
+        "stages": [
+            {"id": "prepare", "command": stage("prepare"), "inputs": [str(source)],
+             "outputs": [str(work / "source-analysis.json"), str(work / "component-inventory.json")]},
+            {"id": "gate-ab", "command": stage("gate-ab"),
+             "inputs": [str(work / "source-analysis.json"), str(work / "task-graph.json")],
+             "outputs": [str(work / "conversion-plan.json"), str(work / "gate-b.json")]},
+            {"id": "implementation", "command": stage("implementation"), "inputs": [str(work / "conversion-plan.json")],
+             "outputs": [str(target / "index.jsx"), str(target / "index.scss")]},
+            {"id": "pre-delivery", "command": stage("pre-delivery"), "inputs": [str(target)],
+             "outputs": [str(work / "component-coverage.json"), str(work / "ui-matrix-validation.json")]},
+            {"id": "build", "cwd": str(miniapp), "command": ["npm", "run", "build:weapp"],
+             "inputs": [str(target)], "outputs": [str(compiled)],
+             "hash_paths": [str(target)], "artifact_paths": [str(compiled)],
+             "evidence_out": str(work / "build-evidence.json")},
+            {"id": "runtime", "command": stage("runtime"), "inputs": [str(work / "interaction-contracts.resolved.json")],
+             "outputs": [str(work / "runtime-results.json")]},
+            {"id": "gate-c", "command": stage("gate-c"), "inputs": [str(target), str(compiled)],
+             "outputs": [str(work / "gate-c.json")]},
+            {"id": "finalize", "command": stage("finalize"), "inputs": [str(work)],
+             "outputs": [str(work / "conversion-report.md")]},
+        ],
+    }
+    config_path = Path(args.output).resolve() if args.output else work / "pipeline-config.json"
+    write_json(config_path, config)
+    print(json.dumps({
+        "config": str(config_path), "target": str(target),
+        "package_root": package_root, "mode": mode,
+    }, ensure_ascii=False))
+    if args.run:
+        run(
+            sys.executable, str(SCRIPT_DIR / "conversion_supervisor.py"),
+            "supervise", "--config", str(config_path),
+            allow_blocked=True,
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "assert_terminal_delivery.py"),
+            "--state", str(work / "pipeline-state.json"),
+        )
+
+
+if __name__ == "__main__":
+    main()

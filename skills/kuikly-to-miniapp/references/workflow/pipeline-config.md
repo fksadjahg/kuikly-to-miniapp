@@ -1,0 +1,134 @@
+# Pipeline 配置与恢复协议
+
+本文件是 `run_conversion_pipeline.py`、`self_heal_loop.py` 和
+`assert_terminal_delivery.py` 的唯一配置说明。`SKILL.md` 只保留阶段入口和硬门禁。
+
+## 1. 范围
+
+- `scope=complete`：必须运行完整八阶段、提供 `target_lock`，且最终状态为 `complete`。
+- `scope=partial`：必须提供非空 `partial_reason`；不得描述为完整转换。
+- 命令必须是 argv 数组，不经过 shell。
+- 路径应使用绝对路径；相对路径以 `work_dir` 为基准。
+
+## 2. 固定八阶段
+
+完整转换按以下顺序运行：
+
+1. `prepare`
+2. `gate-ab`
+3. `implementation`
+4. `pre-delivery`
+5. `build`
+6. `runtime`
+7. `gate-c`
+8. `finalize`
+
+`implementation` 可设为 `manual: true`。目标代码不存在时，流水线以退出码 `2`
+和 `waiting-codex` 暂停；代码补齐后以同一配置恢复。不得用空命令伪造完成阶段。
+
+默认完整转换不要求使用者手写本配置。执行：
+
+```bash
+python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/create_pipeline_config.py \
+  /absolute/ExamplePage.kt --run
+```
+
+脚本会生成 `pipeline-meta.json`、本文件定义的完整八阶段配置和 target lock，然后交给
+`conversion_supervisor.py`；监督器再驱动 `run_conversion_pipeline.py`。只有需要覆盖
+无法唯一推断的分包或目标时才传
+`--package-root`、`--slug` 或 `--target`。
+
+监督器额外维护：
+
+- `task-graph.json`：复杂度指标、安全并行任务、私有输出和禁止写入边界；
+- `supervisor-state.json`：循环、标准问题签名、修复次数和下一 Codex repair task；
+- `pipeline-state.json`：仍是阶段恢复、指纹和终态事实源。
+
+## 3. target_lock
+
+完整转换至少锁定：
+
+```json
+{
+  "miniapp_root": "/absolute/miniapp",
+  "package_root": "package-name",
+  "page_slug": "warehouse-manage",
+  "source_dir": "/absolute/miniapp/src/package-name/pages/warehouse-manage",
+  "route": "package-name/pages/warehouse-manage/index",
+  "compiled_dir": "/absolute/miniapp/dist/weapp/package-name/pages/warehouse-manage"
+}
+```
+
+源码目录、路由和编译目录必须互相对应。Build 退出码为零但目标 JS/JSON/WXML
+不存在或为空时，状态必须为 `needs-codex-repair`，错误签名为
+`build-zero-without-target-artifacts`。
+
+## 4. 阶段字段
+
+每个阶段可包含：
+
+- `id`：阶段名。
+- `command`：argv 数组。
+- `cwd`：执行目录。
+- `inputs`：决定阶段是否失效的输入。
+- `outputs`：成功后必须存在的产物。
+- `hash_paths`：纳入输入 hash 的文件或目录。
+- `artifact_paths`：纳入产物 hash 的文件或目录。
+- `evidence_out`：Build 证据文件。
+- `manual`：仅用于 Codex 手工实现暂停点。
+
+Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码和实际产物路径。
+源文件变化、配置变化、上游阶段重跑或产物缺失都应使下游证据失效。
+
+## 5. 状态与恢复
+
+`pipeline-state.json` 是恢复事实源：
+
+- `status=running`：仍在执行。
+- `status=waiting-codex`：等待目标实现，不是交付终态。
+- `status=needs-codex-repair`：已识别失败，需修复后重跑。
+- `status=blocked`：有合规阻断证据。
+- `status=complete`：所有必需阶段和终态断言通过。
+
+恢复时只复用输入 hash、配置和产物均未变化的成功阶段；否则从最早失效阶段重跑。
+最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的
+`blocked`，可以结束任务。
+
+## 6. 自修复
+
+`self_heal_loop.py` 的 `checks` 与 `fixers` 都使用 argv 数组。规则：
+
+- 默认最多三轮。
+- 修复器只处理明确匹配的诊断签名，默认不得重复执行。
+- 每次修复后从第一项检查重跑。
+- 写入 `self-heal-report.json` 和 `repair-ledger.json`。
+- 未匹配问题写入 `self-heal-candidates.jsonl`，状态为 `codex-repair-required`。
+- 未经稳定复现、validator/fixer 回归测试和评审，不得把候选自动晋升为公共规则。
+
+主流水线优先通过 `conversion_supervisor.py supervise --config ...` 运行。监督器仅自动
+执行 `pipeline-config.json.supervisor.diagnostics` 中正则匹配且具有 argv-only
+`fixer` 的规则；单一问题最多三次。未匹配问题输出
+`status=codex-repair-required`，Codex 必须读取原始日志、修复根因并使用同一配置继续。
+不得把未知业务问题交给通用文本替换器。
+
+Taro 2 的具体错误签名和修复方式只维护在
+`../mapping/conversion-pitfalls.md`，本文件不复制。
+
+## 7. 最小配置
+
+```json
+{
+  "scope": "partial",
+  "partial_reason": "仅验证分析与门禁",
+  "work_dir": "/tmp/kuikly-to-miniapp/example",
+  "stages": [
+    {
+      "id": "prepare",
+      "command": ["python3", "/absolute/prepare_conversion.py", "/absolute/Page.kt"],
+      "outputs": ["/tmp/kuikly-to-miniapp/example/analysis.json"]
+    }
+  ]
+}
+```
+
+完整配置必须补齐固定八阶段和 `target_lock`。

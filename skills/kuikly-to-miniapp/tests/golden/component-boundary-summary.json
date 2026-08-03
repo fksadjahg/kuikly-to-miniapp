@@ -1,0 +1,8 @@
+{
+  "minimum_nodes": 7,
+  "required_preserve_names": [
+    "FriendCard",
+    "SearchBar"
+  ],
+  "expected_coverage": 100.0
+}

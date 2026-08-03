@@ -1,0 +1,14 @@
+{
+  "album_dynamic_search_page": {
+    "package_root": "package-list",
+    "page_slug": "search_dynamic"
+  },
+  "personal_album_search": {
+    "package_root": "package-list",
+    "page_slug": "search_result_list"
+  },
+  "album_friends_page": {
+    "package_root": "package-list",
+    "page_slug": "friends-page-full"
+  }
+}

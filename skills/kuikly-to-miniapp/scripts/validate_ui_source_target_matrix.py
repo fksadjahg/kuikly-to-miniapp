@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Validate every Kuikly UI node and visual fact against target JSX/SCSS source."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+from pathlib import Path
+
+
+STATIC_LENGTHS = {"height", "width", "fontSize", "borderRadius", "padding", "margin"}
+NON_EXACT = {"dynamic", "platform", "accepted-difference"}
+JSX_CLASS_RE = re.compile(
+    r"className\s*=\s*(?:[\"'](?P<quoted>[^\"']+)[\"']|\{\s*`(?P<template>[^`]*)`\s*\})"
+)
+
+
+def load_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def flatten_nodes(view_tree):
+    result = []
+
+    def visit(node):
+        if not isinstance(node, dict):
+            return
+        result.append(node)
+        for child in node.get("children") or []:
+            visit(child)
+
+    for root in (view_tree or {}).get("roots") or []:
+        visit(root)
+    return result
+
+
+def rows(document):
+    value = document.get("rows") if isinstance(document, dict) else document
+    return value if isinstance(value, list) else []
+
+
+def first_number(value):
+    match = re.search(r"(?<![\w.])-?\d+(?:\.\d+)?", str(value or ""))
+    return float(match.group(0)) if match else None
+
+
+def numeric_values(value):
+    return [
+        float(item)
+        for item in re.findall(r"(?<![\w.])-?\d+(?:\.\d+)?", str(value or ""))
+    ]
+
+
+def read_design_width(miniapp_root: Path | None):
+    if miniapp_root is None:
+        return None
+    config = miniapp_root / "config" / "index.js"
+    if not config.is_file():
+        return None
+    match = re.search(
+        r"\bdesignWidth\s*:\s*(?P<value>\d+(?:\.\d+)?)",
+        config.read_text(encoding="utf-8"),
+    )
+    return float(match.group("value")) if match else None
+
+
+def resolve_target_file(target: Path, raw_path):
+    if not raw_path:
+        return None
+    candidate = Path(raw_path)
+    if not candidate.is_absolute():
+        candidate = target / candidate
+    try:
+        resolved = candidate.resolve()
+        resolved.relative_to(target.resolve())
+    except (OSError, ValueError):
+        return None
+    return resolved
+
+
+def selector_block(text, selector):
+    if not selector:
+        return text
+    opening = re.search(rf"{re.escape(selector)}\s*\{{", text)
+    if not opening:
+        return None
+    depth = 1
+    index = opening.end()
+    while index < len(text) and depth:
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+        index += 1
+    return text[opening.end(): index - 1] if depth == 0 else None
+
+
+def source_fact_value(constraint):
+    if constraint.get("source_value") is not None:
+        return first_number(constraint.get("source_value"))
+    return first_number(constraint.get("expression"))
+
+
+def validate_evidence(row, target, errors):
+    source_id = str(row.get("source_id") or "missing")
+    target_file = resolve_target_file(target, row.get("target_file"))
+    if not target_file or not target_file.is_file():
+        errors.append(f"{source_id}: target_file missing/outside target")
+        return None
+    text = target_file.read_text(encoding="utf-8")
+    locator = str(row.get("target_locator") or "")
+    if not locator or locator not in text:
+        errors.append(f"{source_id}: target_locator {locator!r} not found in {target_file}")
+        return None
+    for condition in row.get("conditions") or []:
+        expression = str(condition.get("target_expression") or "")
+        if not expression or expression not in text:
+            errors.append(f"{source_id}: condition target_expression {expression!r} not found")
+    for content in row.get("content") or []:
+        expression = str(content.get("target_expression") or "")
+        if not expression or expression not in text:
+            errors.append(f"{source_id}: content target_expression {expression!r} not found")
+    for attr in row.get("attrs") or []:
+        expression = str(attr.get("target_expression") or "")
+        if not expression or expression not in text:
+            errors.append(f"{source_id}: attr target_expression {expression!r} not found")
+    return text
+
+
+def validate_style(row, constraint, text, scale, tolerance, errors):
+    source_id = str(row.get("source_id"))
+    conversion = str(row.get("conversion") or "scaled")
+    if conversion in NON_EXACT:
+        if not row.get("rationale"):
+            errors.append(f"{source_id}: {conversion} conversion requires rationale")
+        return
+    prop = str(row.get("target_property") or "")
+    target_value = row.get("target_value")
+    if not prop or target_value is None:
+        errors.append(f"{source_id}: exact style row requires target_property and target_value")
+        return
+    block = selector_block(text, str(row.get("target_locator") or ""))
+    if block is None:
+        errors.append(f"{source_id}: selector block not found")
+        return
+    declaration = re.search(
+        rf"(?:^|[;{{\s]){re.escape(prop)}\s*:\s*([^;}}]+)", block, re.MULTILINE
+    )
+    if not declaration:
+        errors.append(f"{source_id}: CSS property {prop!r} not found in selector")
+        return
+    actual = declaration.group(1).strip()
+    if str(target_value).replace(" ", "") != actual.replace(" ", ""):
+        errors.append(
+            f"{source_id}: declared target_value={target_value!r}, actual CSS={actual!r}"
+        )
+    source_values = numeric_values(
+        constraint.get("source_value")
+        if constraint.get("source_value") is not None
+        else constraint.get("expression")
+    )
+    target_values = numeric_values(target_value)
+    if constraint.get("constraint") in STATIC_LENGTHS and source_values:
+        if not target_values:
+            errors.append(f"{source_id}: numeric source fact requires numeric target_value")
+            return
+        if len(source_values) != len(target_values):
+            errors.append(
+                f"{source_id}: pixel contract value count mismatch; "
+                f"source={source_values}, target={target_values}"
+            )
+            return
+        for index, (source_value, actual_target) in enumerate(
+            zip(source_values, target_values), 1
+        ):
+            expected = source_value * scale
+            if not math.isclose(actual_target, expected, abs_tol=tolerance):
+                errors.append(
+                    f"{source_id}: pixel contract mismatch at value {index}; "
+                    f"source={source_value}dp, expected={expected:g} design px "
+                    f"at scale={scale:g}, actual={actual_target:g}"
+                )
+
+
+def validate_reverse_target_coverage(target, matrix_rows, errors):
+    node_locators = []
+    for row in matrix_rows:
+        identifier = str(row.get("source_id") or "")
+        if row.get("kind") == "node" or identifier.startswith("ui."):
+            node_locators.append(str(row.get("target_locator") or ""))
+    uncovered = []
+    for path in sorted(target.rglob("*")):
+        if path.suffix not in {".js", ".jsx", ".tsx"} or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in JSX_CLASS_RE.finditer(text):
+            value = match.group("quoted") or match.group("template") or ""
+            for class_name in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", value):
+                if class_name in {"true", "false"}:
+                    continue
+                if not any(class_name in locator for locator in node_locators):
+                    line = text.count("\n", 0, match.start()) + 1
+                    uncovered.append(f"{path.relative_to(target)}:{line} class={class_name}")
+    for item in sorted(set(uncovered)):
+        errors.append(f"target-visible-node has no source UI row: {item}")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Require source-backed target evidence for every UI node and visual fact"
+    )
+    parser.add_argument("--source-analysis", required=True)
+    parser.add_argument("--matrix", required=True)
+    parser.add_argument("--target", required=True)
+    parser.add_argument("--output", required=True)
+    parser.add_argument("--miniapp-root")
+    parser.add_argument("--design-width", type=float)
+    parser.add_argument("--reference-viewport", type=float, default=375.0)
+    parser.add_argument("--tolerance", type=float, default=0.01)
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args()
+
+    analysis = load_json(Path(args.source_analysis).resolve())
+    matrix_path = Path(args.matrix).resolve()
+    matrix = load_json(matrix_path)
+    target = Path(args.target).resolve()
+    matrix_rows = rows(matrix)
+    by_id = {}
+    duplicates = []
+    for row in matrix_rows:
+        identifier = str(row.get("source_id") or "")
+        if identifier in by_id:
+            duplicates.append(identifier)
+        by_id[identifier] = row
+
+    nodes = flatten_nodes(analysis.get("view_tree"))
+    constraints = analysis.get("visual_constraints") or []
+    errors = [f"duplicate matrix row: {item}" for item in duplicates]
+    covered_nodes = 0
+    covered_constraints = 0
+    miniapp_root = Path(args.miniapp_root).resolve() if args.miniapp_root else None
+    detected_design_width = read_design_width(miniapp_root)
+    design_width = args.design_width or detected_design_width
+    if design_width is None:
+        errors.append(
+            "design width is unknown; pass --miniapp-root or --design-width"
+        )
+        design_width = 750.0
+    scale = design_width / args.reference_viewport
+
+    for node in nodes:
+        identifier = str(node.get("id") or node.get("source_id") or "")
+        row = by_id.get(identifier)
+        if not row:
+            errors.append(f"{identifier}: UI node has no matrix row")
+            continue
+        text = validate_evidence(row, target, errors)
+        if text is None:
+            continue
+        source_conditions = node.get("conditions") or []
+        if len(row.get("conditions") or []) < len(source_conditions):
+            errors.append(
+                f"{identifier}: {len(source_conditions)} source condition(s), "
+                f"{len(row.get('conditions') or [])} mapped"
+            )
+            continue
+        source_content = node.get("content_inputs") or []
+        if len(row.get("content") or []) < len(source_content):
+            errors.append(
+                f"{identifier}: {len(source_content)} source content input(s), "
+                f"{len(row.get('content') or [])} mapped"
+            )
+            continue
+        source_attrs = node.get("attr_inputs") or []
+        if len(row.get("attrs") or []) < len(source_attrs):
+            errors.append(
+                f"{identifier}: {len(source_attrs)} source attr input(s), "
+                f"{len(row.get('attrs') or [])} mapped"
+            )
+            continue
+        covered_nodes += 1
+
+    for constraint in constraints:
+        identifier = str(constraint.get("source_id") or constraint.get("id") or "")
+        row = by_id.get(identifier)
+        if not row:
+            errors.append(f"{identifier}: visual constraint has no matrix row")
+            continue
+        text = validate_evidence(row, target, errors)
+        before = len(errors)
+        if text is not None and constraint.get("constraint") != "compose-view-presence":
+            validate_style(row, constraint, text, scale, args.tolerance, errors)
+        if text is not None and len(errors) == before:
+            covered_constraints += 1
+
+    validate_reverse_target_coverage(target, matrix_rows, errors)
+
+    summary = {
+        "ui_nodes": len(nodes),
+        "ui_nodes_covered": covered_nodes,
+        "visual_constraints": len(constraints),
+        "visual_constraints_covered": covered_constraints,
+        "design_width": design_width,
+        "design_width_source": (
+            "argument"
+            if args.design_width is not None
+            else "miniapp-config"
+            if detected_design_width is not None
+            else "missing"
+        ),
+        "reference_viewport": args.reference_viewport,
+        "scale": scale,
+    }
+    result = {
+        "schema_version": "2.0-source-target-pixel-contract",
+        "matrix": str(matrix_path),
+        "target": str(target),
+        "summary": summary,
+        "errors": errors,
+        "passed": bool(nodes) and bool(constraints) and not errors,
+        "evidence_mode": "source-target-static",
+    }
+    output = Path(args.output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.strict and not result["passed"]:
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()

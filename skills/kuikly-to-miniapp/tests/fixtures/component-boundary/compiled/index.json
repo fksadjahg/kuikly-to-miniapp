@@ -1,0 +1,6 @@
+{
+  "usingComponents": {
+    "FriendCard": "./friend-card/index",
+    "SearchBar": "./search-bar/index"
+  }
+}
