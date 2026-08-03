@@ -54,7 +54,22 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 | target-reuse | refined analysis、target candidates、miniapp 搜索范围 | 候选路径、契约和副作用证据 | 只读 |
 | mapping | refined analysis、mapping draft、mapping rules | 按 `source_id` 的补全建议和阻塞项 | 仅写 worker 私有文件 |
 | interactions | required gestures/routes、interaction draft | 完整有序交互合同建议 | 仅写 worker 私有文件 |
-| ui-components | AST/UI tree、component inventory、assets | UI/组件/视觉约束清单 | 仅写 worker 私有文件 |
+| ui-components | `ui-outline.draft.json`、AST/UI tree、component inventory、assets | `parallel/ui-components/ui-outline.json` | 仅写 worker 私有文件 |
+
+### 轻量 UI outline
+
+当同一页面 owner 至少有 2 个 `boundary_policy=preserve` 的一级区域时，监督器必须生成
+`ui-outline.draft.json`。静态组件 demo 不启用；需要启用时，即使只有 2 个 worker 名额，
+也必须保留 `ui-components`。
+
+该 worker 只审核一级区域，不展开每个 UI 节点。每个区域记录：顺序、显示条件、粗粒度
+布局（行/列/列表/Swiper/弹层及主要尺寸或背景）、数据源、资产、可见文案、目标策略和
+源码证据。候选若是嵌套区、技术 wrapper、纯状态 owner、重复插槽或平台不可见内容，
+必须在 `candidate_dispositions` 中明确说明，不能静默丢弃。
+
+主 agent 将审核结果合并为工作区根目录的 `ui-outline.json`，再运行
+`scripts/ui_outline.py validate`。它只保证模块覆盖、顺序和条件不丢失，不替代 Gate C
+逐节点、逐属性、截图或 runtime 校验。
 
 给每个 worker 的任务说明必须包含：
 
@@ -102,7 +117,8 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 1. 每条结论能定位到源码、目标源码或编译/runtime 证据。
 2. 同一 `source_id` 的冲突结论按源码事实和更强证据裁决，不按多数票。
 3. worker 未覆盖、低置信度或冲突项回到主 agent，不得默认为完成。
-4. 合并后重新运行对应 Gate；worker 的“通过”结论不能替代脚本门禁。
-5. 任一 worker 失败、超时或不可用时，主 agent 接管该分片并继续，不得因此跳过产物。
+4. 多区域页面合并后运行 `scripts/ui_outline.py validate`，再把结果交给 Gate B。
+5. 合并后重新运行对应 Gate；worker 的“通过”结论不能替代脚本门禁。
+6. 任一 worker 失败、超时或不可用时，主 agent 接管该分片并继续，不得因此跳过产物。
 
 在进度更新中简要说明拆成了哪些任务、哪些已合并以及当前门禁；最终 `conversion-report.md` 仍只报告可验证的页面转换事实，不记录 agent 数量作为质量证据。

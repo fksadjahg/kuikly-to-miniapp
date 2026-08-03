@@ -16,6 +16,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ui_outline import build_draft as build_ui_outline_draft
+from ui_outline import outline_required
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PARALLEL_TASKS = (
@@ -118,32 +121,54 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         or len(interactions) >= 2
         or len(components) + len(visual) >= 2
     )
-    selected = PARALLEL_TASKS[:workers] if should_split else ()
+    selected = list(PARALLEL_TASKS[:workers]) if should_split else []
+    lightweight_ui_required = outline_required(inventory) and not static_demo
+    if should_split and lightweight_ui_required and not any(
+        task_id == "ui-components" for task_id, _ in selected
+    ):
+        selected[-1] = next(item for item in PARALLEL_TASKS if item[0] == "ui-components")
+    ui_outline_draft = work_dir / "ui-outline.draft.json"
+    if lightweight_ui_required and not ui_outline_draft.exists():
+        save_json(ui_outline_draft, build_ui_outline_draft(analysis, inventory))
     tasks = []
     for task_id, description in selected:
         output_dir = work_dir / "parallel" / task_id
         previous = previous_tasks.get(task_id) or {}
+        output_file = output_dir / (
+            "ui-outline.json" if task_id == "ui-components" else "result.json"
+        )
+        prompt = (
+            f"执行 Kuikly 转小程序规划子任务 {task_id}：{description}。"
+            f"只读共享产物，输出写入 {output_dir}；逐项给出 source_id、源码/目标证据、"
+            "阻塞项和建议，不修改目标业务代码或共享 JSON，不宣布门禁通过。"
+        )
+        if task_id == "ui-components":
+            prompt += (
+                f"以 {ui_outline_draft} 为草稿，只整理一级可见区域的顺序、显示条件、"
+                "行列/列表/Swiper/弹层布局摘要、主要数据源、资产、文案和目标组件策略；"
+                f"合并重复广告位或技术 wrapper 时写 disposition，完成后把 reviewed 产物写到 {output_file}。"
+            )
+        inputs = [
+            str(work_dir / "source-analysis.refined.json"),
+            str(work_dir / "component-inventory.json"),
+            str(work_dir / "conversion-plan.json"),
+        ]
+        if task_id == "ui-components":
+            inputs.extend([str(work_dir / "kotlin-ast.json"), str(ui_outline_draft)])
         tasks.append({
             "id": task_id,
             "status": previous.get("status", "pending"),
             "mode": "agent-readonly",
             "description": description,
-            "inputs": [
-                str(work_dir / "source-analysis.refined.json"),
-                str(work_dir / "component-inventory.json"),
-                str(work_dir / "conversion-plan.json"),
-            ],
+            "inputs": inputs,
             "output_dir": str(output_dir),
+            "output_file": str(output_file),
             "forbidden_writes": [
                 str(work_dir / "mapping-inventory.resolved.json"),
                 str(work_dir / "interaction-contracts.resolved.json"),
                 str(target) if target else "<target>",
             ],
-            "prompt": (
-                f"执行 Kuikly 转小程序规划子任务 {task_id}：{description}。"
-                f"只读共享产物，输出写入 {output_dir}；逐项给出 source_id、源码/目标证据、"
-                "阻塞项和建议，不修改目标业务代码或共享 JSON，不宣布门禁通过。"
-            ),
+            "prompt": prompt,
             **({"result": previous["result"]} if previous.get("result") else {}),
         })
     graph = {
@@ -160,6 +185,12 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
             "components": len(components),
             "visual_items": len(visual),
             "static_demo_fast_path": static_demo,
+        },
+        "lightweight_ui": {
+            "required": lightweight_ui_required,
+            "draft": str(ui_outline_draft) if lightweight_ui_required else None,
+            "merged": str(work_dir / "ui-outline.json"),
+            "policy": "primary-regions-only",
         },
         "serial_barriers": ["gate-a", "merge-plan", "gate-b", "implementation", "build", "gate-c"],
         "tasks": tasks,

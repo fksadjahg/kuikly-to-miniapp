@@ -1150,6 +1150,127 @@ print(json.dumps([{
             self.assertTrue(all(item["mode"] == "agent-readonly" for item in graph["tasks"]))
             self.assertTrue(all(str(target.resolve()) in item["forbidden_writes"] for item in graph["tasks"]))
 
+    def test_supervisor_reserves_ui_worker_for_l2_multi_region_page(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-ui-task-graph-") as temp_value:
+            temp = Path(temp_value)
+            features = [
+                {
+                    "source_id": f"event.item_{index}",
+                    "delivery_tier": "required",
+                    "category": "event",
+                }
+                for index in range(4)
+            ]
+            (temp / "source-analysis.refined.json").write_text(
+                json.dumps({
+                    "identity": {"source_path": "/source/WorkbenchPage.kt"},
+                    "delivery": {"features": features},
+                }),
+                encoding="utf-8",
+            )
+            (temp / "analysis.json").write_text(
+                json.dumps({
+                    "coverage": {"entry_reachable_source_files": ["/source/WorkbenchPage.kt"]}
+                }),
+                encoding="utf-8",
+            )
+            components = [
+                {
+                    "source_id": f"component.workbench.region_{index}",
+                    "owner": "WorkbenchMainView",
+                    "name": f"Region{index}",
+                    "boundary_policy": "preserve",
+                    "source_evidence": [{"path": "/source/WorkbenchPage.kt", "line": index * 10}],
+                }
+                for index in range(1, 4)
+            ]
+            (temp / "component-inventory.json").write_text(
+                json.dumps({"components": components}),
+                encoding="utf-8",
+            )
+            result = self.run_script_raw(
+                "conversion_supervisor.py",
+                "plan", "--work-dir", temp, "--target", temp / "target",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            graph = json.loads((temp / "task-graph.json").read_text())
+            self.assertEqual(graph["complexity"], "L2")
+            self.assertEqual(
+                {item["id"] for item in graph["tasks"]},
+                {"target-reuse", "ui-components"},
+            )
+            self.assertTrue(graph["lightweight_ui"]["required"])
+            draft = json.loads((temp / "ui-outline.draft.json").read_text())
+            self.assertEqual(len(draft["regions"]), 3)
+            ui_task = next(item for item in graph["tasks"] if item["id"] == "ui-components")
+            self.assertTrue(ui_task["output_file"].endswith("parallel/ui-components/ui-outline.json"))
+            self.assertTrue(any(item.endswith("kotlin-ast.json") for item in ui_task["inputs"]))
+
+    def test_ui_outline_requires_source_review_then_accepts_primary_regions(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-ui-outline-") as temp_value:
+            temp = Path(temp_value)
+            analysis_path = temp / "analysis.json"
+            inventory_path = temp / "inventory.json"
+            outline_path = temp / "ui-outline.json"
+            analysis_path.write_text(
+                json.dumps({"identity": {"source_path": "/source/WorkbenchPage.kt"}}),
+                encoding="utf-8",
+            )
+            inventory_path.write_text(
+                json.dumps({
+                    "components": [
+                        {
+                            "source_id": f"component.workbench.region_{index}",
+                            "owner": "WorkbenchMainView",
+                            "name": name,
+                            "boundary_policy": "preserve",
+                            "source_evidence": [{
+                                "path": "/source/WorkbenchPage.kt",
+                                "line": index * 10,
+                            }],
+                        }
+                        for index, name in enumerate(
+                            ("Header", "SalesOrder", "CommonApplications"), start=1
+                        )
+                    ]
+                }),
+                encoding="utf-8",
+            )
+            self.run_script(
+                "ui_outline.py", "draft",
+                "--source-analysis", analysis_path,
+                "--component-inventory", inventory_path,
+                "--output", outline_path,
+            )
+            draft_result = self.run_script_raw(
+                "ui_outline.py", "validate",
+                "--outline", outline_path,
+                "--component-inventory", inventory_path,
+            )
+            self.assertNotEqual(draft_result.returncode, 0)
+
+            outline = json.loads(outline_path.read_text())
+            outline["status"] = "reviewed"
+            outline["unresolved"] = []
+            for region in outline["regions"]:
+                region.update({
+                    "visibility_condition": "always",
+                    "layout_summary": "vertical primary region",
+                    "target_strategy": "new-component",
+                    "review_status": "reviewed",
+                })
+            outline_path.write_text(json.dumps(outline), encoding="utf-8")
+            reviewed_result = self.run_script_raw(
+                "ui_outline.py", "validate",
+                "--outline", outline_path,
+                "--component-inventory", inventory_path,
+                "--report-out", temp / "ui-outline-validation.json",
+            )
+            self.assertEqual(reviewed_result.returncode, 0, reviewed_result.stderr)
+            report = json.loads((temp / "ui-outline-validation.json").read_text())
+            self.assertTrue(report["passed"])
+            self.assertEqual(report["counts"]["covered_candidates"], 3)
+
     def test_static_demo_uses_shallow_contract_collection(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-demo-") as temp_value:
             temp = Path(temp_value)

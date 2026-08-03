@@ -91,6 +91,11 @@ Gate A 产物存在后必须读取 `task-graph.json`。当 `should_split=true` �
 目标代码或共享 JSON。主 agent 校验并合并后重跑 Gate B。无法启动 worker 时，主 agent
 必须依次消费全部 task，不能跳过。
 
+多区域页面使用轻量 UI outline：监督器复用既有 AST/UI tree 和 component inventory
+生成 `ui-outline.draft.json`，并确保有限 worker 名额中包含 `ui-components`。该 worker
+只补齐一级区域的顺序、显示条件、布局摘要、主要数据源、资产、文案和目标策略，不重复
+Gate C 的逐节点视觉矩阵。主 agent 审核后合并为 `ui-outline.json`，否则 Gate B 不通过。
+
 每次监督循环固定执行：
 
 ```text
@@ -160,6 +165,10 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/dra
 python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/interaction_contracts.py \
   draft --source-analysis <work-dir>/source-analysis.refined.json \
   --output <work-dir>/interaction-contracts.json
+
+python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/ui_outline.py \
+  validate --outline <work-dir>/ui-outline.json \
+  --component-inventory <work-dir>/component-inventory.json
 ```
 
 Mapping 字段、层级、状态和一对一矩阵只以 `mapping-rules.md` 为准。草稿必须使用
@@ -179,6 +188,9 @@ required + supporting；失败时禁止写业务代码。
 - `blockers`：源码或规划合同仍不完整，必须先解决；
 - `automation_blockers`：计划已知，但确定性生成器不覆盖；
 - `implementation_queue`：交给 Codex Migrator 的可执行工作单元。
+
+存在审核后的轻量 UI outline 时，`implementation_queue` 必须先按 `order` 列出
+`ui-region:*` 工作单元，使页面先形成完整模块骨架，再实现区域内部能力。
 
 不得把“生成器不支持”混成 Gate B 源码未知；也不得因为存在 implementation queue
 就把空壳代码标为完成。
@@ -273,6 +285,7 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/fin
 - `refine_source_analysis.py`：delivery tier 和 blocker 处置。
 - `draft_mapping_from_analysis.py`：逐项 mapping 草稿与 reuse 候选。
 - `interaction_contracts.py`：交互草稿、I1–I4 和 runtime 验证。
+- `ui_outline.py`：多区域页面的一级模块草稿与 Gate B 轻量校验。
 - `enforce_generation_gates.py`：Gate A/B。
 - `resolve_conversion_plan.py`：解析 mapping/交互草稿并生成可执行 Gate B 计划或 blocker。
 - `generate_taro_from_ir.py`：从已批准计划保守生成其支持范围内的 Taro 源码、UI 矩阵和路由。

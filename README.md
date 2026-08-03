@@ -37,8 +37,8 @@
 README 里需要明确区分“入口”和“后续流程”。当前实际执行顺序是：
 
 1. `SKILL.md` 接收用户请求，要求的最小输入只有 Kotlin 绝对路径。
-2. `prepare_conversion.py` 创建 `/tmp/kuikly-to-miniapp/<slug>/` 工作区，并生成 `conversion-request.json`、`analysis.json`、`source-context.md`、`source-analysis.json`、`kotlin-ast.json`、`component-inventory.json`、`interaction-contracts.draft.json`、IR draft、target candidates 和 mapping draft。
-3. Collector 明确分离 `candidate_source_files` 与 `entry_reachable_source_files`；默认语义分析和 component inventory 只消费入口可达集。Gate A 通过后按 [`task-orchestration.md`](./skills/kuikly-to-miniapp/references/workflow/task-orchestration.md) 拆分证据任务。交互草稿会过滤伪导航，但 Gate I2 拒绝空 action/result、占位文本、未声明的空 guard 和未审阅 branches。
+2. `prepare_conversion.py` 创建 `/tmp/kuikly-to-miniapp/<slug>/` 工作区，并生成 `conversion-request.json`、`analysis.json`、`source-context.md`、`source-analysis.json`、`kotlin-ast.json`、`component-inventory.json`、`interaction-contracts.draft.json`、IR draft、target candidates 和 mapping draft；多区域页面由 Supervisor 复用这些产物生成轻量 `ui-outline.draft.json`。
+3. Collector 明确分离 `candidate_source_files` 与 `entry_reachable_source_files`；默认语义分析和 component inventory 只消费入口可达集。Gate A 通过后按 [`task-orchestration.md`](./skills/kuikly-to-miniapp/references/workflow/task-orchestration.md) 拆分证据任务；多区域页面会保留 `ui-components` 任务，只审核一级模块的顺序、条件、粗布局、数据/资产/文案和目标策略，并合并成 `ui-outline.json`。交互草稿会过滤伪导航，但 Gate I2 拒绝空 action/result、占位文本、未声明的空 guard 和未审阅 branches。
    `demos|samples` 下无请求、无路由参数且只关闭当前页的展示型 Page 会分类为
    `static-component-demo`：只收集直接组件合同，不递归父类和视觉工具的私有依赖，
    Supervisor 也不会拆并行规划任务。`Module`、`Config` 等通用类型名不能单独形成
@@ -70,6 +70,8 @@ README 里需要明确区分“入口”和“后续流程”。当前实际执�
 4. Gate B 只验证转换计划：mapping 草稿一律为 `pending-classification`；页面直接责任逐项映射，preserve 组件用 UI 边界合同、ViewModel/Model/Helper 用 owner contract、密集样式区域用 visual contract 继承内部 source IDs（ID 不删除，事件/路由/平台能力不允许继承隐藏，Gate C 仍逐项反查）；同节点 touch/click/longPress 合并为 gesture family 并附源码窗口，但必须标记 `source_review.status=reviewed` 才能通过。
    Preserve ComposeView 的 props、events、children、状态所有权、视觉和交互范围会优先
    从 component inventory 生成 `source-derived` 合同；目标路径和复用决策仍需审阅。
+   多区域页面还必须提交已审核的轻量 UI outline；Gate B 校验一级模块覆盖、顺序与显示条件，
+   并把 `ui-region:*` 按顺序放到 implementation queue 前部。像素和逐节点还原仍留在 Gate C。
 5. Codex 按 mapping 实现页面和组件，并用 `sync_mapping_evidence.py` 回填源码位置、目标位置和验证证据。迁移代码中的来源、生命周期、业务动作、适配层和 Taro 2 workaround 必须有中文维护性注释。
 6. 构建前先执行中文维护性注释门禁，再执行源码语法、import/export、路由和 Taro 2 render scope 检查；之后执行完整 `build:weapp` 和 WXML/递归组件产物检查。
 7. Gate C 独立重跑最终源码/ESLint、required+supporting 差集、组件覆盖、UI 静态矩阵和严格三步 parity，再验证 runtime 与所有 pending/差异处置；不能靠手写 `status=pass` 绕过真实命令。
@@ -161,6 +163,7 @@ skills/kuikly-to-miniapp/
 │   ├── refine_source_analysis.py                  # 分配能力档位、处置框架符号并生成 refined analysis
 │   ├── draft_mapping_from_analysis.py             # 根据 refined analysis 生成 mapping 草稿和复用候选
 │   ├── interaction_contracts.py                   # 草拟、校验并核对交互合同及 runtime 结果
+│   ├── ui_outline.py                              # 草拟并校验一级 UI 模块、顺序、条件和粗布局
 │   ├── enforce_generation_gates.py                # 执行生成前 Gate A/B，阻止脏分析或不完整规划
 │   ├── generate_miniapp_page.py                   # 生成中性 Taro 页面骨架和 conversion-report.json
 │   ├── register_route.py                          # 向 app.jsx 指定分包安全追加页面路由
@@ -218,7 +221,7 @@ References 不再维护第二份目录 README。按 [`staged-reading.md`](./skil
 | 组 | 主脚本 | 职责 |
 |---|---|---|
 | 准备与源码事实 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py` | 请求规范化、依赖收集、语义事实、AST/UI 树 |
-| 分级与规划 | `refine_source_analysis.py`、`draft_mapping_from_analysis.py`、`kotlin_ast_analyzer.py`、`interaction_contracts.py` | required/supporting 分级、mapping 草稿、组件边界和交互合同 |
+| 分级与规划 | `refine_source_analysis.py`、`draft_mapping_from_analysis.py`、`kotlin_ast_analyzer.py`、`interaction_contracts.py`、`ui_outline.py` | required/supporting 分级、mapping 草稿、组件边界、交互合同和轻量 UI 模块顺序 |
 | 生成与集成 | `generate_miniapp_page.py`、`sync_mapping_evidence.py`、`register_route.py` | 安全脚手架、实现证据同步、路由注册 |
 | Gate A/B/C | `enforce_generation_gates.py`、`compare_component_coverage.py`、`validate_ui_static_matrix.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 分别验证分析/规划、组件、UI 矩阵草稿、逐节点源码/像素合同和最终交付 |
 | 构建与产物 | `validate_maintainability_comments.py`、`validate_pre_delivery.py`、`validate_taro2_render_scope.py`、`validate_taro2_wxml_bindings.py`、`validate_source_target_contracts.py`、`validate_output.sh` | 中文维护性注释门禁、源码工程正确性、Taro 2/WXML、DTO/Swiper 和递归组件产物 |

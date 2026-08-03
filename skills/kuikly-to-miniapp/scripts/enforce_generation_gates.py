@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import List, Optional, Set
 
 from interaction_contracts import required_source_ids, validate_contract
+from ui_outline import outline_required, validate_outline
 
 SOURCE_COLLECTIONS = {
     "params": "param",
@@ -653,6 +654,7 @@ def evaluate(
     collector: Optional[dict],
     interaction_contracts: Optional[dict] = None,
     component_inventory: Optional[dict] = None,
+    ui_outline: Optional[dict] = None,
     use_refined: bool = False,
     tiers: Optional[Set[str]] = None,
 ):
@@ -727,13 +729,24 @@ def evaluate(
                 result["hard_failures"].extend(
                     component_boundary_blockers(component_inventory, mapping)
                 )
+                if component_inventory and outline_required(component_inventory):
+                    if ui_outline is None:
+                        result["hard_failures"].append(
+                            "reviewed ui-outline.json is required for pages with multiple primary regions"
+                        )
+                    else:
+                        ui_result = validate_outline(ui_outline, component_inventory)
+                        result["hard_failures"].extend(
+                            f"ui-outline: {item}" for item in ui_result["failures"]
+                        )
+                        result["counts"]["ui_outline"] = ui_result["counts"]
             discovered = discover_source_ids(analysis, tiers=tiers)
             mapped = list(iter_mapping_entries(mapping.get("mapping_inventory", mapping)))
-            result["counts"] = {
+            result["counts"].update({
                 "discovered_source_ids": len(discovered),
                 "mapping_entries": len(mapped),
                 "mapping_tiers": sorted(tiers),
-            }
+            })
         required_interactions = required_source_ids(analysis)
         if required_interactions:
             if interaction_contracts is None:
@@ -800,6 +813,10 @@ def main():
         help="AST-derived component-inventory.json; required for plan/generate",
     )
     parser.add_argument(
+        "--ui-outline",
+        help="Reviewed lightweight primary-region ui-outline.json; required for multi-region pages",
+    )
+    parser.add_argument(
         "--report-out",
         help="Write gate result JSON (default: beside source-analysis as generation-gates.json)",
     )
@@ -857,6 +874,11 @@ def main():
         if args.component_inventory
         else None
     )
+    ui_outline = (
+        read_json(Path(args.ui_outline).expanduser().resolve())
+        if args.ui_outline
+        else None
+    )
 
     tiers = parse_tiers(args.tiers, args.include_supporting)
     # If analysis has no delivery block and user did not ask for refined, keep legacy all-ids Gate B.
@@ -871,6 +893,7 @@ def main():
         collector,
         interaction_contracts,
         component_inventory,
+        ui_outline,
         use_refined=use_refined,
         tiers=tiers,
     )
@@ -882,6 +905,8 @@ def main():
         result["interaction_contracts"] = str(
             Path(args.interaction_contracts).expanduser().resolve()
         )
+    if args.ui_outline:
+        result["ui_outline"] = str(Path(args.ui_outline).expanduser().resolve())
 
     report_out = (
         Path(args.report_out).expanduser().resolve()

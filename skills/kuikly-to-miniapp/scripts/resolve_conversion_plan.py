@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from ui_outline import outline_required, validate_outline
+
 
 def read_json(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
@@ -354,6 +356,7 @@ def main() -> None:
     parser.add_argument("--output", required=True)
     parser.add_argument("--mapping-output")
     parser.add_argument("--interactions-output")
+    parser.add_argument("--ui-outline")
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
@@ -367,6 +370,8 @@ def main() -> None:
     draft_mapping = work_dir / "mapping-inventory.auto-draft.json"
     draft_interactions = work_dir / "interaction-contracts.auto-draft.json"
     target_rel = f"src/{args.package_root}/pages/{args.slug}"
+    ui_outline_path = Path(args.ui_outline).resolve() if args.ui_outline else None
+    ui_outline = read_json(ui_outline_path) if ui_outline_path else None
 
     subprocess.run([
         sys.executable, str(script_dir / "draft_mapping_from_analysis.py"),
@@ -412,6 +417,16 @@ def main() -> None:
         item for item in blockers if any(marker in item for marker in automation_markers)
     ]
     planning_blockers = [item for item in blockers if item not in automation_blockers]
+    if outline_required(component_inventory):
+        if ui_outline is None:
+            planning_blockers.append(
+                "ui-outline: reviewed ui-outline.json is required for this multi-region page"
+            )
+        else:
+            ui_validation = validate_outline(ui_outline, component_inventory)
+            planning_blockers.extend(
+                f"ui-outline: {item}" for item in ui_validation["failures"]
+            )
     for entry in resolved_entries:
         source_id = str(entry.get("source_id") or "")
         own_blockers = [item for item in blockers if item.startswith(source_id + ":")]
@@ -472,6 +487,28 @@ def main() -> None:
     }
     write_json(mapping_path, mapping_document)
     write_json(interactions_path, interactions)
+    ui_region_queue = [
+        {
+            "work_unit_id": f"ui-region:{region.get('region_id')}",
+            "category": "ui-region",
+            "source_ids": region.get("source_ids") or [],
+            "target": target_rel,
+            "target_contract": {
+                "order": region.get("order"),
+                "visibility_condition": region.get("visibility_condition"),
+                "layout_summary": region.get("layout_summary"),
+                "data_sources": region.get("data_sources") or [],
+                "assets": region.get("assets") or [],
+                "visible_copy": region.get("visible_copy") or [],
+                "target_strategy": region.get("target_strategy"),
+            },
+            "source_evidence": region.get("source_evidence") or [],
+        }
+        for region in sorted(
+            (ui_outline or {}).get("regions") or [],
+            key=lambda item: int(item.get("order") or 0),
+        )
+    ]
     plan = {
         "schema_version": "1.0",
         "status": "ready" if not planning_blockers else "blocked",
@@ -483,6 +520,7 @@ def main() -> None:
         "source_analysis": str(analysis_path),
         "mapping": str(mapping_path),
         "interactions": str(interactions_path),
+        "ui_outline": str(ui_outline_path) if ui_outline_path else None,
         "target": {
             "miniapp_root": str(Path(args.miniapp_root).resolve()),
             "package_root": args.package_root,
@@ -492,7 +530,7 @@ def main() -> None:
         "work_units": draft.get("planning_units") or {},
         "blockers": planning_blockers,
         "automation_blockers": automation_blockers,
-        "implementation_queue": [
+        "implementation_queue": ui_region_queue + [
             {
                 "source_id": item.get("source_id"),
                 "category": item.get("category"),

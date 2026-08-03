@@ -70,6 +70,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
     mapping = work / "mapping-inventory.resolved.json"
     interactions = work / "interaction-contracts.resolved.json"
     inventory = work / "component-inventory.json"
+    ui_outline = work / "ui-outline.json"
     plan = work / "conversion-plan.json"
     compiled = Path(meta["compiled_target"])
 
@@ -103,21 +104,27 @@ def execute_stage(stage: str, meta_path: Path) -> None:
                 "pending_tasks": [item.get("id") for item in pending_tasks],
             }, ensure_ascii=False))
             raise SystemExit(2)
-        run(
+        resolve_args = [
             sys.executable, str(SCRIPT_DIR / "resolve_conversion_plan.py"),
             "--source-analysis", str(analysis), "--component-inventory", str(inventory),
             "--miniapp-root", str(miniapp), "--package-root", meta["package_root"],
             "--slug", meta["slug"], "--output", str(plan),
             "--mapping-output", str(mapping), "--interactions-output", str(interactions),
-        )
-        run(
+        ]
+        if ui_outline.exists():
+            resolve_args.extend(["--ui-outline", str(ui_outline)])
+        run(*resolve_args)
+        gate_args = [
             sys.executable, str(SCRIPT_DIR / "enforce_generation_gates.py"),
             "--stage", "generate", "--source-analysis", str(analysis),
             "--collector-analysis", str(work / "analysis.json"), "--mapping", str(mapping),
             "--interaction-contracts", str(interactions),
             "--component-inventory", str(inventory), "--use-refined",
             "--report-out", str(work / "gate-b.json"),
-        )
+        ]
+        if ui_outline.exists():
+            gate_args.extend(["--ui-outline", str(ui_outline)])
+        run(*gate_args)
     elif stage == "implementation":
         if meta.get("mode") == "sync":
             if not (target / "index.jsx").exists() and not (target / "index.js").exists():

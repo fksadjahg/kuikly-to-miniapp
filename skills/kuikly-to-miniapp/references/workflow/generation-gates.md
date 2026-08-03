@@ -8,6 +8,7 @@
 - `scripts/kotlin_ast_analyzer.py`（同时生成 AST/UI 树和 component inventory）
 - `scripts/draft_mapping_from_analysis.py`（mapping 草稿 + reuse 检索建议）
 - `scripts/interaction_contracts.py`（`draft/validate/runtime`）
+- `scripts/ui_outline.py`（多区域页面的轻量 UI 模块草稿与校验）
 - `scripts/enforce_generation_gates.py`
 - `scripts/sync_mapping_evidence.py`（实现后回填 `target_evidence`）
 - `scripts/adversarial_gap_check.py`（Gate C 前对抗审）
@@ -76,6 +77,7 @@ python3 scripts/enforce_generation_gates.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
   --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.draft.json \
   --interaction-contracts /tmp/kuikly-to-miniapp/<slug>/interaction-contracts.json \
+  --ui-outline /tmp/kuikly-to-miniapp/<slug>/ui-outline.json \
   --component-inventory /tmp/kuikly-to-miniapp/<slug>/component-inventory.json
 ```
 
@@ -90,6 +92,12 @@ python3 scripts/enforce_generation_gates.py \
 - `boundary_policy=preserve` 的组件没有 `reuse-component/new-component/platform-adapter` 规划
 - preserve 边界合同缺 `props/events/state_owner/lifecycle/visual_scope/interaction_scope/child_components`
 - 内部条目声明 `covered_by_boundary`，但边界合同未在 `covered_source_ids` 中逐项列出
+- 多区域页面缺少已审核的 `ui-outline.json`，或仍有 `source-review-required` / `unresolved`
+- 一级区域缺少顺序、显示条件、布局摘要、数据源、资产、可见文案、目标策略或源码证据
+- preserve 一级区域既未进入 outline，也未在 `candidate_dispositions` 中给出明确去向
+
+轻量 UI outline 只在 Gate B 防止整块模块、顺序和显示条件遗漏；它不做像素级判断，
+也不替代 Gate C 的逐节点 UI 矩阵、源码反查、截图和 runtime 证据。
 
 ### Gate B 的两层规划单位
 
