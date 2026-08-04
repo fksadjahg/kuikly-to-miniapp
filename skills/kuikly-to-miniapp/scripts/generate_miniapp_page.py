@@ -143,6 +143,29 @@ def load_analysis(analysis_path: Path):
     return json.loads(analysis_path.read_text(encoding="utf-8"))
 
 
+def render_scaffold_report(report: dict) -> str:
+    """Render the only target-side conversion report artifact."""
+    unresolved = report.get("unresolved_components") or []
+    unresolved_lines = [f"- `{item}`" for item in unresolved] or ["- 无"]
+    status = "阻塞：仅生成脚手架" if report["generation_gates"]["scaffold_only"] else "待严格审计"
+    return "\n".join([
+        "# Kuikly → Taro 转换报告",
+        "",
+        f"- 源文件：`{report['source_path']}`",
+        f"- 目标路由：`{report['target_route']}`",
+        f"- 当前状态：{status}",
+        "",
+        "## 未解析组件",
+        "",
+        *unresolved_lines,
+        "",
+        "## 说明",
+        "",
+        "此文件是目标目录唯一的转换报告。机器映射、门禁和审计证据保留在工作区，不复制到业务源码目录。",
+        "",
+    ])
+
+
 def replace_tokens(text: str, mapping):
     for key, value in mapping.items():
         text = text.replace(f"{{{{{key}}}}}", value)
@@ -210,7 +233,7 @@ def enforce_gates(script_dir: Path, args) -> None:
     else:
         if not args.mapping:
             raise SystemExit(
-                "Refusing business generation: pass --mapping <conversion-report.json or mapping inventory> "
+                "Refusing business generation: pass --mapping <mapping inventory JSON> "
                 "with every required- and supporting-tier source_id covered for complete conversion "
                 "(see source-analysis-rules.md Delivery Tiers). "
                 "Complete mapping before generate_miniapp_page / migration."
@@ -255,7 +278,7 @@ def main():
     )
     parser.add_argument(
         "--mapping",
-        help="conversion-report.json / mapping inventory covering every source_id",
+        help="Work-directory mapping inventory covering every source_id",
     )
     parser.add_argument(
         "--interaction-contracts",
@@ -411,9 +434,8 @@ def main():
         replace_tokens(PAGE_SCSS_TEMPLATE, mapping),
         encoding="utf-8",
     )
-    (output_dir / "conversion-report.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    (output_dir / "conversion-report.md").write_text(
+        render_scaffold_report(report), encoding="utf-8"
     )
 
     print(json.dumps({"output_dir": str(output_dir), "target_route": report["target_route"]}, ensure_ascii=False))

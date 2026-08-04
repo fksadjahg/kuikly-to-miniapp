@@ -61,7 +61,12 @@ def candidate_regions(component_inventory: dict) -> tuple[str, list[dict]]:
     return owner, candidates
 
 
-def outline_required(component_inventory: dict) -> bool:
+def outline_required(component_inventory: dict, source_kind: str | None = None) -> bool:
+    # The outline is a page-level primary-region planning aid. A ComposeView's
+    # nested custom children are component boundaries, not independent page
+    # regions; Gate C still validates every UI node and visual constraint.
+    if source_kind == "component":
+        return False
     _, candidates = candidate_regions(component_inventory)
     return len(candidates) >= 2
 
@@ -106,7 +111,11 @@ def _non_placeholder(value: object) -> bool:
     return str(value or "").strip().lower() not in PLACEHOLDERS
 
 
-def validate_outline(outline: dict, component_inventory: dict) -> dict:
+def validate_outline(
+    outline: dict,
+    component_inventory: dict,
+    source_kind: str | None = None,
+) -> dict:
     _, candidates = candidate_regions(component_inventory)
     candidate_ids = {str(item["source_id"]) for item in candidates}
     failures: list[str] = []
@@ -118,7 +127,7 @@ def validate_outline(outline: dict, component_inventory: dict) -> dict:
         failures.append("ui-outline status must be reviewed")
     if outline.get("unresolved"):
         failures.append("ui-outline unresolved must be empty")
-    if outline_required(component_inventory) and len(regions) < 2:
+    if outline_required(component_inventory, source_kind=source_kind) and len(regions) < 2:
         failures.append("ui-outline must retain at least two reviewed primary regions")
 
     covered: set[str] = set()
@@ -210,6 +219,7 @@ def main() -> None:
     validate = subparsers.add_parser("validate")
     validate.add_argument("--outline", required=True)
     validate.add_argument("--component-inventory", required=True)
+    validate.add_argument("--source-kind", choices=("page", "component"))
     validate.add_argument("--report-out")
     args = parser.parse_args()
 
@@ -222,7 +232,7 @@ def main() -> None:
         return
 
     outline = read_json(Path(args.outline).resolve())
-    result = validate_outline(outline, inventory)
+    result = validate_outline(outline, inventory, source_kind=args.source_kind)
     if args.report_out:
         write_json(Path(args.report_out).resolve(), result)
     print(json.dumps(result, ensure_ascii=False, indent=2))

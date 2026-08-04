@@ -6,7 +6,8 @@
 
 ## 启动规则
 
-完成 `prepare_conversion.py` 并读完其全部产物后，主 agent 必须评估是否拆分。满足下列任一条件时默认拆分，不必等待用户再次确认：
+完成 `prepare_conversion.py` 且 Gate A 通过后，监督器必须先区分页面、表现型组件与复杂组件。
+以下原子数量阈值只用于页面/复杂组件，不得直接套到表现型 ComposeView：
 
 - refined required + supporting 能力不少于 12 项；
 - 源文件和递归依赖合计不少于 8 个；
@@ -25,6 +26,8 @@ python3 scripts/conversion_supervisor.py plan \
 ```
 
 并以 `task-graph.json.should_split`、`recommended_workers` 和 `tasks` 为执行事实源。
+若基础组件被判为 L3/L4，或 raw atom score 与 decision score 明显背离，主 agent 必须把它视为
+classifier 异常，禁止机械派发。
 无法启动子 agent 时按图串行消费，不能把任务图标为已完成或直接跳过。
 
 ## 串行骨架
@@ -46,6 +49,19 @@ python3 scripts/conversion_supervisor.py plan \
 Gate A 未通过不得派发 mapping 或实现任务。Gate B 未通过不得写业务代码。Gate C 和最终报告只能由主 agent 在全部结果合并后执行。
 
 ## 并行规划窗口
+
+### 单组件快速路径
+
+`source_kind=component` 且无 request/route/storage/module/event bus/platform effect，源码覆盖完整，
+正向业务文件、公开合同、gesture family、入口 UI 节点和唯一 preserve 依赖均在监督器上限内时：
+
+- `complexity=L1-component-fast-path`、`should_split=false`、`tasks=[]`；
+- 页面级 UI outline 不启用，嵌套 Badge/Link 等仍保留 component boundary；
+- mapping/interaction 保持逐 source ID，implementation queue 聚合为 contract、render、adapter
+  工作包；
+- source kind 不决定 target kind，显式 Demo page 继续按 page build/route 验证。
+
+快路径只压缩人工决策单位，不删除审计事实，不跳过 Gate A/B/C、隔离构建或报告。
 
 Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 个并发 worker。优先按产物边界拆分：
 
@@ -80,7 +96,13 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 - 固定返回格式：结论、逐项证据、阻塞项、建议 patch 或私有产物路径；
 - 不得自行宣布 Gate 通过或页面完成。
 
-不要让多个 worker 直接编辑 `mapping-inventory.draft.json`、`interaction-contracts.json`、`conversion-report.json` 或同一目标目录。worker 输出写入工作区的 `parallel/<task-id>/`；主 agent 校验来源位置、去重并合并到共享事实源。
+所有 worker 默认 `fork_turns=none`，先读监督器生成的 `planning-brief.json`。每个 worker 的共享
+声明输入不得超过 256 KiB；canonical source-analysis/mapping 只能按分配 source ID 定点查询，
+禁止整文件注入上下文。`conversion-plan.json` 尚未生成时不得列为 planning worker 输入。
+
+不要让多个 worker 直接编辑 `mapping-inventory.draft.json`、`interaction-contracts.json`、
+工作区审计证据或同一目标目录。worker 输出写入工作区的 `parallel/<task-id>/`；主 agent
+校验来源位置、去重并合并到共享事实源。
 
 每个 task 的状态必须由主 agent 更新为
 `pending|running|completed|failed|merged`；只有 `merged` 才能作为 Gate B 输入。worker
@@ -93,7 +115,7 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 以下文件和操作始终由主 agent 独占：
 
 - 页面 `index.jsx`、页面 Store、路由注册及共享组件修改；
-- `mapping-inventory.draft.json`、`interaction-contracts.json`、`conversion-report.json`；
+- `mapping-inventory.draft.json`、`interaction-contracts.json` 和工作区审计证据；
 - mapping evidence 同步、冲突解决、构建修复和最终报告；
 - 对 shared component、API wrapper、全局配置的任何写入。
 
@@ -108,7 +130,32 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 - UI 静态矩阵和资产核对；
 - 已有 runtime/截图证据的独立复核。
 
-完整 `build:weapp`、会写同一报告的命令、DevTools 同一会话操作和自动修复循环保持串行。并行检查失败后，先由主 agent 汇总根因，再进行一轮集中修复，避免多个 worker 竞争改码。
+目标隔离构建、会写同一报告的命令、DevTools 同一会话操作和自动修复循环保持串行。并行检查失败后，先由主 agent 汇总根因，再进行一轮集中修复，避免多个 worker 竞争改码。
+
+## 独立组件批量轻量模式
+
+用户已经把多个互不依赖的组件明确分片时，不再为每个组件重复页面级全链路：
+
+1. 主 agent 一次性扫描目标工程组件约定、Demo 容器、路由和构建基线，形成批次摘要；固定
+   每个 worker 的 source root、target root、demo route、公开合同和最多 2 个调用点。
+2. 每个 worker 的源码范围限定为组件入口目录、明确 Demo、公开 Attr/Event/Controller/helper
+   和直接可达合同依赖。首次采集统一使用
+   `--max-depth 3 --max-external-depth 1 --max-files 40`。
+   component 模式默认关闭自动扩容；只有主 agent 审核具体未展开边后才可显式开启。
+   命中 40 文件上限、上下文超过 2 MiB，或 candidate 明显多于 entry-reachable 时必须在
+   refine 前停止，按确认依赖边收窄；不得仅提高上限吞入整个 core、foundation 或 demos。
+3. worker 只写独占组件目录和独占 Demo 页，并运行定向静态检查；不得启动全量 watch、
+   全量构建、Gate C 或最终报告。
+4. 主 agent 合并共享 Demo 入口和路由，先跑语法/ESLint/render-scope/component-ui/路由
+   定向检查；全部通过后集中执行目标隔离构建、编译图校验和一次批次审计。隔离产物写入
+   批次工作区，不覆盖项目原有 `dist`。
+5. mapping、parity、gate、audit JSON 留在 `/tmp/kuikly-to-miniapp/<batch>/`；目标目录只放
+   `conversion-report.md`。
+6. source hash、collector 参数和目标约定未变化时直接复用工作区产物，不重复 Collector/
+   Analyzer；目标隔离构建、目标路由校验和 finalizer 均由主 agent 在合并后执行。
+
+目标隔离构建日志与 manifest 只放批次工作区。多个目标必须串行写入各自 output root，
+避免并发覆盖构建证据。
 
 ## 合并与失败处理
 

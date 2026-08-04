@@ -1,13 +1,14 @@
 # 转换验收报告规范
 
-每次生成并完善 Kuikly → Taro 页面或组件后，都必须执行构建、源码/WXML检查、运行场景验证和语义等价审计，然后生成目标目录下的两份报告。转换审计回答的是：**Kuikly 侧已经实现的能力，在小程序侧是否实现、是否等价、差异是否可接受**。
+每次生成并完善 Kuikly → Taro 页面或组件后，都必须执行构建、源码/WXML检查、运行场景验证和语义等价审计，然后在目标目录生成一份中文报告。转换审计回答的是：**Kuikly 侧已经实现的能力，在小程序侧是否实现、是否等价、差异是否可接受**。
 
 ```text
-conversion-report.json  # 机器可读，保存映射、验证、清单、差异和评分
-conversion-report.md    # 中文验收报告，供开发、测试和业务查看
+<work-dir>/mapping-inventory.resolved.json  # 机器映射与审计证据，不复制到目标目录
+<target>/conversion-report.md               # 唯一交付报告，供开发、测试和业务查看
 ```
 
-不再生成 `conversion-audit/` 子目录。源清单、目标清单和差异结果统一写入 `conversion-report.json.audit`，避免与顶层 `mapping_inventory` 重复。
+不再生成目标侧机器报告或 `conversion-audit/` 子目录。源清单、目标清单和差异结果写入
+工作区 mapping 的 `audit` 字段，最终只渲染到目标侧 Markdown。
 
 ## 语义功能 ID
 
@@ -106,17 +107,20 @@ style.avatar_radius
 ```bash
 python3 scripts/finalize_conversion_report.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --source /absolute/path/to/Source.kt \
   --miniapp-root <miniapp-root> \
   --target <target-source-directory> \
   --compiled-target <compiled-target-directory> \
+  --output-md <target-source-directory>/conversion-report.md \
   --strict
 ```
 
-统一调用 `finalize_conversion_report.py`。它默认在 `conversion-report.json` 同目录生成 `conversion-report.md`，把内部审计结果写回 JSON 的 `audit` 字段，并在审计阻塞时仍覆盖旧报告。`--strict` 在任一强制门禁未通过时返回非零状态。
+统一调用 `finalize_conversion_report.py`。它读取工作区 mapping 证据，把内部审计结果写回
+工作区并在目标目录生成 `conversion-report.md`；审计阻塞时仍覆盖旧 Markdown。`--strict`
+在任一强制门禁未通过时返回非零状态。
 
-即使 `--strict` 因源分析不干净、mapping 不完整、构建失败、运行证据缺失或分数不足而失败，也必须尽量写出 `conversion-report.json` 和中文 `conversion-report.md`。失败报告要说明阻塞层、具体原因和下一步，不能因为未通过就没有校验文件。**没有 `conversion-report.md` 视为转换会话未完成。**
+即使 `--strict` 因源分析不干净、mapping 不完整、构建失败、运行证据缺失或分数不足而失败，也必须写出中文 `conversion-report.md`。失败报告要说明阻塞层、具体原因和下一步，不能因为未通过就没有报告。**没有 `conversion-report.md` 视为转换会话未完成。**
 
 业务代码生成前还必须通过 `enforce_generation_gates.py --stage generate`（见 `references/workflow/generation-gates.md`）。
 

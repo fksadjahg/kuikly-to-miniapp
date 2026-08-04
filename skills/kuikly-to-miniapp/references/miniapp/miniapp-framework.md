@@ -23,8 +23,8 @@
 - 路由生成前搜索 `src/utils/route_utils.js`、领域 helper、`src/app.jsx` 和真实调用点；`this.$router.params` 按字符串输入显式规范化。
 - UI 优先使用 `@tarojs/components` 和已有业务组件；Kuikly 默认列布局必须在 SCSS 明确表达；列表需验证 `response → normalize → computed/group → row → compiled WXML`。
 - 路由追加到合适分包，写入 `app.jsx` 的路径相对 package root；存在同路线时不得重复追加。
-- 页面至少包含 `index.jsx`、`index.scss`、`conversion-report.json` 和中文 `conversion-report.md`；只有状态规模足够时才新增 `store.js`。
-- `conversion-report.json` 是 mapping、验证、差异、评分和交付门禁的唯一机器报告，不再创建重复 `conversion-audit/` 子树。
+- 页面至少包含 `index.jsx`、`index.scss` 和中文 `conversion-report.md`；只有状态规模足够时才新增 `store.js`。
+- mapping、验证、差异、评分和交付门禁的机器证据保留在任务工作区，不复制到页面目录，也不创建 `conversion-audit/` 子树。
 - 列表、搜索、结果和 feed 页面优先 `package-list`；相册详情/分享优先 `package-album`；通用工具页才使用 `package-common`。无法确定时先记录路由决策阻塞，不凭名称猜复用契约。
 
 ## 目录

@@ -173,15 +173,18 @@ def search_tokens(name: str) -> List[str]:
     return sorted(token for token in tokens if token and token.lower() not in generic)
 
 
-def scan_reuse_candidates(miniapp_root: Path, tokens: List[str], limit: int = 8) -> List[dict]:
-    if not miniapp_root.exists() or not tokens:
+def build_reuse_corpus(miniapp_root: Path) -> List[dict]:
+    """Read the target source corpus once for all mapping features.
+
+    The previous implementation recursively walked and read the entire miniapp
+    once per source_id, making planning O(features × project files) in disk I/O.
+    """
+    if not miniapp_root.exists():
         return []
     roots = [miniapp_root / rel for rel in SEARCH_ROOTS if (miniapp_root / rel).exists()]
     if not roots:
         roots = [miniapp_root / "src"] if (miniapp_root / "src").exists() else [miniapp_root]
-
-    patterns = [re.compile(re.escape(token), re.I) for token in tokens[:6]]
-    hits = []
+    corpus = []
     seen = set()
     extensions = {".js", ".jsx", ".ts", ".tsx", ".scss", ".json"}
     for root in roots:
@@ -193,9 +196,6 @@ def scan_reuse_candidates(miniapp_root: Path, tokens: List[str], limit: int = 8)
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
-                continue
-            matched = [token for token, pattern in zip(tokens[:6], patterns) if pattern.search(text)]
-            if not matched:
                 continue
             key = str(path)
             if key in seen:
@@ -213,16 +213,38 @@ def scan_reuse_candidates(miniapp_root: Path, tokens: List[str], limit: int = 8)
             ):
                 if re.search(hint_re, text):
                     contract_hints.append(hint_name)
-            hits.append(
-                {
-                    "path": str(path.relative_to(miniapp_root)),
-                    "matched_tokens": matched,
-                    "contract_scan": contract_hints,
-                    "review": "open file and verify props/side-effects before marking reuse",
-                }
-            )
-            if len(hits) >= limit:
-                return hits
+            corpus.append({
+                "path": str(path.relative_to(miniapp_root)),
+                "text": text,
+                "contract_scan": contract_hints,
+            })
+    return corpus
+
+
+def scan_reuse_candidates(
+    miniapp_root: Path,
+    tokens: List[str],
+    limit: int = 8,
+    corpus: Optional[List[dict]] = None,
+) -> List[dict]:
+    if not miniapp_root.exists() or not tokens:
+        return []
+    patterns = [re.compile(re.escape(token), re.I) for token in tokens[:6]]
+    hits = []
+    rows = corpus if corpus is not None else build_reuse_corpus(miniapp_root)
+    for row in rows:
+        text = row["text"]
+        matched = [token for token, pattern in zip(tokens[:6], patterns) if pattern.search(text)]
+        if not matched:
+            continue
+        hits.append({
+            "path": row["path"],
+            "matched_tokens": matched,
+            "contract_scan": row["contract_scan"],
+            "review": "open file and verify props/side-effects before marking reuse",
+        })
+        if len(hits) >= limit:
+            return hits
     return hits
 
 
@@ -231,6 +253,7 @@ def build_entry(
     miniapp_root: Optional[Path],
     with_search: bool,
     boundary_owner_index: Optional[dict] = None,
+    reuse_corpus: Optional[List[dict]] = None,
 ) -> dict:
     category = feature.get("category") or "unknown"
     name = feature.get("name") or feature.get("source_id")
@@ -242,7 +265,7 @@ def build_entry(
     if with_search and miniapp_root and tier != "noise":
         # Prefer reuse scan for request/route/capability/list/method names that look reusable.
         if category in {"request", "route", "capability", "list", "method", "event", "state"} or len(tokens) >= 2:
-            reuse = scan_reuse_candidates(miniapp_root, tokens)
+            reuse = scan_reuse_candidates(miniapp_root, tokens, corpus=reuse_corpus)
 
     status = "accepted-difference" if tier == "noise" else "pending"
     target = None
@@ -355,12 +378,18 @@ def main():
         walk(root)
 
     entries = []
+    reuse_corpus = (
+        build_reuse_corpus(miniapp_root)
+        if miniapp_root and not args.no_reuse_search
+        else []
+    )
     for feature in features:
         entry = build_entry(
             feature,
             miniapp_root,
             with_search=not args.no_reuse_search,
             boundary_owner_index=boundary_owner_index,
+            reuse_corpus=reuse_corpus,
         )
         prior = existing_by_id.get(entry["source_id"])
         if prior:

@@ -81,7 +81,8 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 
 - import 边：显式 import、别名 import、通配 import 的实际命中声明；
 - 同包边：未 import 但同包可见的声明；
-- 跨包唯一边：全仓仅一处声明且像业务类型的符号（即使无 import）必须入队；禁止静默跳过；
+- 跨包边：必须有显式 import/alias/wildcard、完整 FQN、接收者类型或函数签名证据；全仓
+  唯一只可用于提示人工查证，不能单独形成 Kotlin 依赖边；
 - 继承边：类声明中的父类、接口、泛型父类和项目自定义基类；
 - DSL 边：`ViewContainer<*, *>.Xxx` 扩展 builder（接收者类型可含空格/星号）、未知 PascalCase 组件调用；若只有 `XxxView` 声明则按 `Xxx → XxxView` 回退；
 - 调用边：当前文件中调用的项目**顶层/扩展**函数（忽略成员方法名碰撞）、object 方法、service/repository/helper 方法；
@@ -152,7 +153,11 @@ rg -n --glob '*.kt' '\bFoo\s*\(|\bFoo\.' <project-root>
 - 嵌套自定义组件与资源；
 - 至少一个能覆盖主要 Attr/Event 的代表性调用方。
 
-组件作为入口时，调用方审查是强制项。若存在多种配置模式，应选择足以覆盖必填属性、可选属性、事件回调和 imperative ref 的多个调用方。
+组件作为入口时，调用方审查是强制项。Collector 必须发现全部调用点候选，再按必填/可选
+Attr、Event、imperative ref、回调、条件/集合使用和 Demo 路径做贪心覆盖排序。只有排名最高的
+两个代表调用点进入完整源码上下文和入口可达证据；其余候选保留路径、命中位置、覆盖信号、
+分数和未选状态，不能因未进入上下文而被当成不存在。两个调用点仍无法覆盖公开合同则 Gate A
+阻断并要求人工提升具体调用点，禁止简单提高到几十个调用文件。
 
 ### 5.5 API、网络和 Service
 
@@ -241,7 +246,27 @@ rg -n --glob '*.kt' '\bFoo\s*\(|\bFoo\.' <project-root>
 
 ## 6. 递归、容量与停止规则
 
-默认脚本参数 `max-depth=6`、`max-external-depth=3`、`max-files=400` 是业务完整性起点，不是随便砍短的上限。`analyze_kuikly_page.py` / `prepare_conversion.py` 默认开启 `--auto-escalate`：一旦因 `max_depth` / `max_external_depth` / `max_files` 截断，会沿完备性阶梯自动抬高到 `10/5/800`、再至 `14/8/1200`，并把 `escalation_steps` 写入 coverage。触发阈值或升到顶仍截断时：
+页面默认参数 `max-depth=6`、`max-external-depth=3`、`max-files=400` 并开启 `--auto-escalate`；一旦因限制截断，会沿完备性阶梯自动抬高到 `10/5/800`、再至 `14/8/1200`。组件默认参数为 `3/1/40` 且**关闭自动扩容**，防止一个基础组件沿通用 helper、同名符号或 Demo 反向链吞入整个 core。只有确认 `unexpanded_dependencies` 是真实入口依赖后，组件任务才显式传 `--auto-escalate`，并把理由写入批次工作区。两种模式都把 `escalation_steps` 写入 coverage。触发阈值或升到顶仍截断时：
+
+Collector 还执行两项不可软化的过收集门禁：
+
+- 实际生成的 `source-context.md` 不得超过 `2 * 1024 * 1024` 字节；
+- 前向候选文件数不得超过 `max(12, entry_reachable × 4)`。
+
+超限时保留完整依赖图、候选索引和具体 `collection_blockers`，但
+`complete_enough_to_claim_full_context=false`，Gate A 必须阻断。修复方式是移除没有确认依赖边
+的完整原文、保留轻量候选索引，或提升确有业务责任的具体边；禁止直接提高阈值或截断正文后
+声称完整。
+
+全项目 Kotlin declaration/import/callable 索引使用 gzip JSON 缓存，默认位于
+`/tmp/kuikly-to-miniapp/.cache/kotlin-index/`。缓存绑定项目根、每个 Kotlin 文件的
+`path + mtime_ns + size` 和 collector 实现 hash；任一变化自动重建。同一页面自动扩容和同批
+组件必须复用已加载索引，不能每轮重新扫描/解析全项目。
+
+组件入口目录外的直接依赖在其完整源文件已收集后可作为 `boundary_leaf` 停止，不因未递归其
+私有依赖图而标 `truncated`；组件目录内的 Attr/Event/helper、显式公开合同和资源仍必须
+继续展开。若转换依赖 external leaf 的内部副作用、错误时序或平台实现，则人工把该边提升
+为真实依赖并显式扩容，不能借 boundary leaf 隐藏所需语义。
 
 1. 标记 `truncated=true`；
 2. 输出尚未展开的队列和原因（必须带具体 `to`/`symbol`，禁止只写“文件未展开”）；
@@ -250,8 +275,9 @@ rg -n --glob '*.kt' '\bFoo\s*\(|\bFoo\.' <project-root>
 
 收集器必须尽量把可达依赖收进图，而不是静默丢掉：
 
-- 跨包且全仓唯一的同名声明：即使没有 import，也必须入队并记边（禁止静默跳过）；
+- 跨包符号必须有显式 import/alias/wildcard、完整 FQN、接收者类型或函数签名证据；“全仓唯一同名”本身不是 Kotlin 解析证据，不得入队；
 - 继承/接口父类型、`acquireModule<T>`、唯一可解析的 camelCase 顶层/扩展调用、`expect/actual` 与平台 source-set twin，都必须形成边；
+- 顶层/扩展 callable 只有同包或显式 import 能自动连边；嵌套 class/object 不得以 `package.Name` 伪装成顶层声明进入全局索引；
 - 找不到声明且像业务类型的 PascalCase 符号，一律进入 `unresolved_project_symbols`（不限于 View/Model/Bean 等后缀）；
 - 多候选不得任选；字符串路由/事件契约记为 `string-contract` 动态边，供人工追目标。
 
@@ -287,6 +313,7 @@ rg -n --glob '*.kt' '\bFoo\s*\(|\bFoo\.' <project-root>
 - `unresolved_assets`；
 - `unexpanded_dependencies`；
 - `requires_call_site_review`、`call_site_review_status` 及已发现/已审查调用方；
+- `contract_boundary_leaves`、`contract_boundary_review_status` 及人工接受状态；
 - `truncated` 和触发的具体阈值。
 
 完整原文优先于只摘取声明。若因容量必须摘取，须同时记录原文件路径、摘取范围、遗漏范围及再次读取方式，且不得把摘取 bundle 称为完整源码上下文。

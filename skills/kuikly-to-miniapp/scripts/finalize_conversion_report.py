@@ -5,8 +5,8 @@ Competitive advantage vs free-form LLM conversion: every run leaves an auditable
 Chinese acceptance report, even when strict delivery fails or source-analysis is blocked.
 
 This wrapper:
-1. Runs the internal conversion audit (prefer --strict when requested)
-2. Guarantees conversion-report.md exists beside conversion-report.json
+1. Runs the internal conversion audit against work-directory machine evidence
+2. Guarantees the target only receives conversion-report.md
 3. If audit cannot run, writes a minimal blocked Markdown with reasons
 """
 
@@ -57,7 +57,11 @@ def main():
         description="Always write conversion-report.md (pass or blocked)."
     )
     parser.add_argument("--source-analysis", required=True)
-    parser.add_argument("--mapping", required=True, help="Target conversion-report.json")
+    parser.add_argument(
+        "--mapping",
+        required=True,
+        help="Work-directory mapping inventory JSON; it is not copied to the target",
+    )
     parser.add_argument("--source", help="Kuikly source path")
     parser.add_argument("--miniapp-root", required=True)
     parser.add_argument("--target", action="append", default=[])
@@ -65,18 +69,25 @@ def main():
     parser.add_argument("--strict", action="store_true")
     parser.add_argument(
         "--output-md",
-        help="Defaults to conversion-report.md beside --mapping",
+        help="Defaults to conversion-report.md under the first --target directory, else beside --mapping",
     )
     args = parser.parse_args()
 
     script_dir = Path(__file__).resolve().parent
     mapping_path = Path(args.mapping).expanduser().resolve()
     analysis_path = Path(args.source_analysis).expanduser().resolve()
-    output_md = (
-        Path(args.output_md).expanduser().resolve()
-        if args.output_md
-        else mapping_path.with_name("conversion-report.md")
-    )
+    if args.output_md:
+        output_md = Path(args.output_md).expanduser().resolve()
+    elif args.target:
+        first_target = Path(args.target[0]).expanduser().resolve()
+        output_md = (
+            first_target / "conversion-report.md"
+            if first_target.suffix == "" or first_target.is_dir()
+            else first_target.parent / "conversion-report.md"
+        )
+    else:
+        output_md = mapping_path.with_name("conversion-report.md")
+    output_md.parent.mkdir(parents=True, exist_ok=True)
     source = args.source or "unknown"
     previous_md_hash = (
         hashlib.sha256(output_md.read_bytes()).hexdigest()
@@ -131,27 +142,10 @@ def main():
             reasons.append(stderr.splitlines()[-1][:400])
         if not reasons:
             reasons.append("audit did not emit Markdown; wrote forced blocked report")
-        # Also stamp JSON audit stub if possible
-        try:
-            mapping_document = json.loads(mapping_path.read_text(encoding="utf-8"))
-        except Exception:
-            mapping_document = {}
-        mapping_document["audit"] = {
-            "schema_version": "2.0",
-            "generated_at": datetime.now(timezone.utc).isoformat(),
-            "delivery_passed": False,
-            "delivery_verdict": "不满足交付门禁",
-            "blocked_stage": "finalize-wrapper",
-            "blockers": reasons,
-        }
-        mapping_path.write_text(
-            json.dumps(mapping_document, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
         write_blocked_md(output_md, source, reasons, "finalize-wrapper")
 
     summary = {
-        "json_report": str(mapping_path),
+        "mapping_evidence": str(mapping_path),
         "markdown_report": str(output_md),
         "markdown_exists": output_md.exists(),
         "audit_exit_code": result.returncode,

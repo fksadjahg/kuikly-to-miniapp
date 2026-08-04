@@ -353,6 +353,11 @@ def main() -> None:
     parser.add_argument("--miniapp-root", required=True)
     parser.add_argument("--package-root", required=True)
     parser.add_argument("--slug", required=True)
+    parser.add_argument(
+        "--target-dir",
+        help="Exact target source directory; defaults to the legacy package pages path",
+    )
+    parser.add_argument("--target-kind", choices=("page", "component"))
     parser.add_argument("--output", required=True)
     parser.add_argument("--mapping-output")
     parser.add_argument("--interactions-output")
@@ -369,17 +374,30 @@ def main() -> None:
     interactions_path = Path(args.interactions_output).resolve() if args.interactions_output else work_dir / "interaction-contracts.resolved.json"
     draft_mapping = work_dir / "mapping-inventory.auto-draft.json"
     draft_interactions = work_dir / "interaction-contracts.auto-draft.json"
-    target_rel = f"src/{args.package_root}/pages/{args.slug}"
+    miniapp_root = Path(args.miniapp_root).resolve()
+    if args.target_dir:
+        target_path = Path(args.target_dir).resolve()
+        try:
+            target_rel = str(target_path.relative_to(miniapp_root))
+        except ValueError as error:
+            raise SystemExit(f"--target-dir must be inside --miniapp-root: {target_path}") from error
+    else:
+        target_rel = f"src/{args.package_root}/pages/{args.slug}"
     ui_outline_path = Path(args.ui_outline).resolve() if args.ui_outline else None
     ui_outline = read_json(ui_outline_path) if ui_outline_path else None
 
-    subprocess.run([
+    draft_mapping_command = [
         sys.executable, str(script_dir / "draft_mapping_from_analysis.py"),
         "--source-analysis", str(analysis_path),
         "--component-inventory", str(Path(args.component_inventory).resolve()),
         "--miniapp-root", str(Path(args.miniapp_root).resolve()),
         "--output", str(draft_mapping),
-    ], check=True)
+    ]
+    source_kind = str((analysis.get("identity") or {}).get("kind") or "")
+    target_kind = args.target_kind or (
+        "component" if "/components/" in target_rel.replace("\\", "/") else "page"
+    )
+    subprocess.run(draft_mapping_command, check=True)
     subprocess.run([
         sys.executable, str(script_dir / "interaction_contracts.py"), "draft",
         "--source-analysis", str(analysis_path), "--output", str(draft_interactions),
@@ -417,13 +435,15 @@ def main() -> None:
         item for item in blockers if any(marker in item for marker in automation_markers)
     ]
     planning_blockers = [item for item in blockers if item not in automation_blockers]
-    if outline_required(component_inventory):
+    if outline_required(component_inventory, source_kind=source_kind):
         if ui_outline is None:
             planning_blockers.append(
                 "ui-outline: reviewed ui-outline.json is required for this multi-region page"
             )
         else:
-            ui_validation = validate_outline(ui_outline, component_inventory)
+            ui_validation = validate_outline(
+                ui_outline, component_inventory, source_kind=source_kind
+            )
             planning_blockers.extend(
                 f"ui-outline: {item}" for item in ui_validation["failures"]
             )
@@ -509,6 +529,89 @@ def main() -> None:
             key=lambda item: int(item.get("order") or 0),
         )
     ]
+    codex_entries = [
+        item for item in resolved_entries
+        if item.get("implementation_mode") == "codex-migration"
+    ]
+    task_graph = read_json(work_dir / "task-graph.json")
+    component_fast_path = bool(
+        (((task_graph.get("metrics") or {}).get("component_fast_path") or {}).get("eligible"))
+    )
+    if component_fast_path:
+        queue_groups = (
+            (
+                "component-contract",
+                {"param", "state", "event", "handle", "computed", "lifecycle", "method"},
+                "Implement the public Attr/Event/controller contract and local state semantics",
+            ),
+            (
+                "component-render",
+                {"ui", "visual", "asset", "copy", "component", "list"},
+                "Implement the component render tree, styles, assets, and preserved child boundaries",
+            ),
+            (
+                "component-adapters",
+                {"request", "route", "capability", "effect", "cleanup"},
+                "Implement remaining platform or behavioral adapters",
+            ),
+        )
+        grouped_queue = []
+        assigned = set()
+        for work_unit_id, categories, objective in queue_groups:
+            rows = [item for item in codex_entries if item.get("category") in categories]
+            if not rows:
+                continue
+            assigned.update(str(item.get("source_id")) for item in rows)
+            grouped_queue.append({
+                "work_unit_id": work_unit_id,
+                "category": "component-work-package",
+                "objective": objective,
+                "source_ids": [item.get("source_id") for item in rows],
+                "target": target_rel,
+                "contracts_by_source_id": {
+                    str(item.get("source_id")): item.get("target_contract")
+                    for item in rows
+                },
+                "source_evidence": [
+                    evidence
+                    for item in rows
+                    for evidence in (item.get("source_evidence") or [])
+                ],
+            })
+        leftovers = [
+            item for item in codex_entries
+            if str(item.get("source_id")) not in assigned
+        ]
+        if leftovers:
+            grouped_queue.append({
+                "work_unit_id": "component-other",
+                "category": "component-work-package",
+                "objective": "Implement remaining source-reviewed component contracts",
+                "source_ids": [item.get("source_id") for item in leftovers],
+                "target": target_rel,
+                "contracts_by_source_id": {
+                    str(item.get("source_id")): item.get("target_contract")
+                    for item in leftovers
+                },
+                "source_evidence": [
+                    evidence
+                    for item in leftovers
+                    for evidence in (item.get("source_evidence") or [])
+                ],
+            })
+        implementation_queue = grouped_queue
+    else:
+        implementation_queue = ui_region_queue + [
+            {
+                "source_id": item.get("source_id"),
+                "category": item.get("category"),
+                "target": item.get("target"),
+                "target_contract": item.get("target_contract"),
+                "source_evidence": item.get("source_evidence") or [],
+            }
+            for item in codex_entries
+        ]
+
     plan = {
         "schema_version": "1.0",
         "status": "ready" if not planning_blockers else "blocked",
@@ -526,21 +629,16 @@ def main() -> None:
             "package_root": args.package_root,
             "slug": args.slug,
             "source_dir": str(Path(args.miniapp_root).resolve() / target_rel),
+            "source_kind": source_kind or "page",
+            "kind": target_kind,
         },
         "work_units": draft.get("planning_units") or {},
         "blockers": planning_blockers,
         "automation_blockers": automation_blockers,
-        "implementation_queue": ui_region_queue + [
-            {
-                "source_id": item.get("source_id"),
-                "category": item.get("category"),
-                "target": item.get("target"),
-                "target_contract": item.get("target_contract"),
-                "source_evidence": item.get("source_evidence") or [],
-            }
-            for item in resolved_entries
-            if item.get("implementation_mode") == "codex-migration"
-        ],
+        "planning_mode": (
+            "component-fast-path" if component_fast_path else "standard"
+        ),
+        "implementation_queue": implementation_queue,
     }
     write_json(output, plan)
     print(json.dumps({

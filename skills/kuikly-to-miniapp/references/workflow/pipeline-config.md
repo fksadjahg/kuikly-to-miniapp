@@ -52,14 +52,22 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 {
   "miniapp_root": "/absolute/miniapp",
   "package_root": "package-name",
+  "source_kind": "component",
+  "target_kind": "page",
   "page_slug": "warehouse-manage",
   "source_dir": "/absolute/miniapp/src/package-name/pages/warehouse-manage",
   "route": "package-name/pages/warehouse-manage/index",
-  "compiled_dir": "/absolute/miniapp/dist/weapp/package-name/pages/warehouse-manage"
+  "compiled_root": "/tmp/kuikly-to-miniapp/warehouse-manage/target-build/weapp",
+  "compiled_dir": "/tmp/kuikly-to-miniapp/warehouse-manage/target-build/weapp/package-name/pages/warehouse-manage"
 }
 ```
 
-源码目录、路由和编译目录必须互相对应。Build 退出码为零但目标 JS/JSON/WXML
+`source_kind` 描述 Kotlin 入口是 page 还是 component；`target_kind` 描述交付目标是 page harness
+还是 component。两者不得互相覆盖：ComposeView 可以显式交付到 Demo page，也可以直接交付组件。
+只有 `target_kind=page` 才要求 route 并校验编译 app.json；component build 只锁定递归组件产物。
+
+`compiled_root` 是可选兼容字段；旧配置缺省时仍读取 `<miniapp_root>/dist/weapp`，新配置
+必须把它指向工作区隔离产物。源码目录、路由和编译目录必须互相对应。Build 退出码为零但目标 JS/JSON/WXML
 不存在或为空时，状态必须为 `needs-codex-repair`，错误签名为
 `build-zero-without-target-artifacts`。
 
@@ -70,15 +78,17 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `id`：阶段名。
 - `command`：argv 数组。
 - `cwd`：执行目录。
-- `inputs`：决定阶段是否失效的输入。
+- `input_groups`：按 `analysis`、`target`、`artifacts` 等责任分组的输入；分别计算 hash。
+- `inputs`：旧配置兼容字段；未提供 `input_groups` 时归入 `default` 组。
 - `outputs`：成功后必须存在的产物。
 - `hash_paths`：纳入输入 hash 的文件或目录。
 - `artifact_paths`：纳入产物 hash 的文件或目录。
 - `evidence_out`：Build 证据文件。
 - `manual`：仅用于 Codex 手工实现暂停点。
 
-Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码和实际产物路径。
-源文件变化、配置变化、上游阶段重跑或产物缺失都应使下游证据失效。
+Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码、耗时和实际产物路径。
+`pipeline-state.json` 为每阶段记录 `input_hashes`、`invalidated_groups`、`elapsed_seconds`、
+`last_action_seconds`、执行/复用次数；源码分析、目标代码和编译产物可分别判断失效。
 
 ## 5. 状态与恢复
 
@@ -90,9 +100,14 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 - `status=blocked`：有合规阻断证据。
 - `status=complete`：所有必需阶段和终态断言通过。
 
-恢复时只复用输入 hash、配置和产物均未变化的成功阶段；否则从最早失效阶段重跑。
+恢复时只复用输入 hash、命令实现和产物均未变化的成功阶段；否则从最早失效阶段重跑。
+上游阶段重新执行但 canonical 输出字节未变化时，不强制重跑输入仍相同的下游阶段。
 最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的
 `blocked`，可以结束任务。
+
+`waiting-codex` 是可恢复暂停，不强制运行 finalize。mapping 输入哈希忽略 finalize 生成的顶层
+`audit` 投影，但仍包含 mapping entries、target evidence 和 parity 等语义字段，避免 audit 时间戳
+造成 Gate C/finalize 自失效循环。
 
 ## 6. 自修复
 

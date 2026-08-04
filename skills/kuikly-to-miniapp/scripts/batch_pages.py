@@ -162,10 +162,11 @@ def sync(args):
             report_result = subprocess.run([
                 sys.executable, str(script_dir / "finalize_conversion_report.py"),
                 "--source-analysis", str(work_dir / "source-analysis.json"),
-                "--mapping", str(target_dir / "conversion-report.json"),
+                "--mapping", str(work_dir / "mapping-inventory.draft.json"),
                 "--source", page["source_path"],
                 "--miniapp-root", str(miniapp_root),
                 "--target", str(target_dir),
+                "--output-md", str(report_path),
             ], capture_output=True, text=True)
             if not report_path.is_file():
                 raise SystemExit(

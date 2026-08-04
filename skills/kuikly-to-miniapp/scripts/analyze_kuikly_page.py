@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 import argparse
+import gzip
+import hashlib
 import json
+import os
 import re
+import tempfile
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -10,7 +14,7 @@ PAGE_RE = re.compile(r"@Page\(([^)]+)\)")
 CLASS_RE = re.compile(r"\bclass\s+([A-Za-z0-9_]+)\s*(?::|\()")
 PACKAGE_RE = re.compile(r"^\s*package\s+([A-Za-z0-9_.]+)", re.MULTILINE)
 IMPORT_RE = re.compile(
-    r"^\s*import\s+([A-Za-z0-9_.]+(?:\.\*)?)(?:\s+as\s+([A-Za-z0-9_]+))?",
+    r"^\s*import\s+([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*(?:\.\*)?)(?:\s+as\s+([A-Za-z0-9_]+))?",
     re.MULTILINE,
 )
 DECL_RE = re.compile(
@@ -81,6 +85,7 @@ FRAMEWORK_TYPES = {
     "JustifyContent", "AlignItems", "AlignSelf", "PositionType",
     "FooterRefreshState", "FooterRefreshEndState", "RefreshViewState",
     "PanGestureParams", "ScrollParams", "Page", "Color", "Size",
+    "InputAttr", "ReplaceWith",
 }
 FRAMEWORK_TYPES.update({
     "Page",
@@ -165,6 +170,11 @@ COLLECTION_ESCALATION_LADDER = (
     {"max_depth": 10, "max_external_depth": 5, "max_files": 800},
     {"max_depth": 14, "max_external_depth": 8, "max_files": 1200},
 )
+INDEX_CACHE_SCHEMA_VERSION = 1
+MAX_SOURCE_CONTEXT_BYTES = 2 * 1024 * 1024
+MAX_CANDIDATE_REACHABLE_RATIO = 4.0
+MIN_CANDIDATES_FOR_RATIO_GATE = 12
+COMPONENT_REPRESENTATIVE_CALL_SITES = 2
 HERITAGE_RE = re.compile(
     r"(?:^|\n)\s*(?:(?:public|private|internal|protected|open|abstract|sealed|data|"
     r"enum|inner|inline|value|annotation|fun|expect|actual)\s+)*"
@@ -179,6 +189,12 @@ ACTUAL_DECL_RE = re.compile(
     r"\bactual\s+(?:class|interface|object|fun|val|var)\s+([A-Za-z0-9_]+)"
 )
 CAMEL_CALL_RE = re.compile(r"\b([a-z][A-Za-z0-9_]*)\s*\(")
+QUALIFIED_TYPE_RE = re.compile(
+    r"\b((?:[a-z_][A-Za-z0-9_]*\.)+[A-Z][A-Za-z0-9_]*)\b"
+)
+QUALIFIED_CALL_RE = re.compile(
+    r"\b((?:[a-z_][A-Za-z0-9_]*\.)+([a-z][A-Za-z0-9_]*))\s*\("
+)
 STRING_CONTRACT_RE = re.compile(
     r'(?:openPage|toKuiklyPage|navigateToPage|toH5Page|toNativePage|postNotify|addNotify|'
     r'wgEvent\(\)\.(?:on|emit)|eventName\s*=)\s*\(\s*"([^"]+)"'
@@ -285,36 +301,170 @@ def declarations(text):
     return sorted(values)
 
 
+def top_level_declarations(text):
+    """Return only declarations that can legally be imported by file FQN.
+
+    DECL_RE deliberately sees nested classes as well. Indexing those nested
+    names as ``package.Name`` makes an unrelated bare symbol look globally
+    resolvable (for example a framework ``Module`` can point at another
+    file's nested ``Module``). Kotlin imports cannot address such a symbol by
+    that FQN, so the dependency index must be scope-aware.
+    """
+    cleaned = strip_comments(text)
+    matches = sorted(
+        [*DECL_RE.finditer(cleaned), *FUN_RE.finditer(cleaned)],
+        key=lambda item: item.start(),
+    )
+    values = set()
+    depth = 0
+    cursor = 0
+    quote = None
+    escaped = False
+    for match in matches:
+        while cursor < match.start():
+            char = cleaned[cursor]
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = None
+            elif char in {'"', "'"}:
+                quote = char
+            elif char == "{":
+                depth += 1
+            elif char == "}":
+                depth = max(0, depth - 1)
+            cursor += 1
+        if depth == 0:
+            values.add(match.group(1))
+    return sorted(values)
+
+
 def relative_path(path, root):
     return str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
 
 
-def build_source_index(project_root):
+def source_index_manifest(project_root):
+    manifest = []
+    for path in sorted(iter_kotlin_files(project_root)):
+        stat = path.stat()
+        manifest.append({
+            "path": str(path),
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+        })
+    return manifest
+
+
+def default_index_cache_path(project_root):
+    cache_key = hashlib.sha256(str(project_root.resolve()).encode("utf-8")).hexdigest()[:20]
+    return Path("/tmp/kuikly-to-miniapp/.cache/kotlin-index") / f"{cache_key}.json.gz"
+
+
+def source_index_parser_fingerprint():
+    return hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+
+
+def load_cached_metadata(cache_path, project_root, manifest):
+    if not cache_path.is_file():
+        return None
+    try:
+        with gzip.open(cache_path, "rt", encoding="utf-8") as handle:
+            document = json.load(handle)
+    except (OSError, ValueError, json.JSONDecodeError):
+        return None
+    if (
+        document.get("schema_version") != INDEX_CACHE_SCHEMA_VERSION
+        or document.get("project_root") != str(project_root.resolve())
+        or document.get("parser_fingerprint") != source_index_parser_fingerprint()
+        or document.get("manifest") != manifest
+    ):
+        return None
+    metadata = {}
+    for item in document.get("metadata") or []:
+        path = Path(item["path"])
+        metadata[path] = {
+            "package": item.get("package") or "",
+            "declarations": item.get("declarations") or [],
+            "index_declarations": item.get("index_declarations") or [],
+            "toplevel_callables": item.get("toplevel_callables") or [],
+            "text": item.get("text") or "",
+        }
+    return metadata if len(metadata) == len(manifest) else None
+
+
+def write_cached_metadata(cache_path, project_root, manifest, metadata):
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    document = {
+        "schema_version": INDEX_CACHE_SCHEMA_VERSION,
+        "parser_fingerprint": source_index_parser_fingerprint(),
+        "project_root": str(project_root.resolve()),
+        "manifest": manifest,
+        "metadata": [
+            {"path": str(path), **value}
+            for path, value in sorted(metadata.items(), key=lambda item: str(item[0]))
+        ],
+    }
+    descriptor, temporary_name = tempfile.mkstemp(
+        prefix=f".{cache_path.name}.", suffix=".tmp", dir=cache_path.parent
+    )
+    os.close(descriptor)
+    temporary_path = Path(temporary_name)
+    try:
+        with gzip.open(temporary_path, "wt", encoding="utf-8") as handle:
+            json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(temporary_path, cache_path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+
+
+def source_indices_from_metadata(metadata):
     by_fqn = {}
     by_simple = defaultdict(set)
     by_toplevel_callable = defaultdict(set)
     by_package = defaultdict(set)
-    metadata = {}
-    for path in iter_kotlin_files(project_root):
-        text = read_text(path)
-        package = package_name(text)
-        decls = declarations(text)
-        callables = toplevel_callables(text)
-        metadata[path] = {
-            "package": package,
-            "declarations": decls,
-            "toplevel_callables": sorted(callables),
-            "text": text,
-        }
+    for path, item in metadata.items():
+        package = item["package"]
         if package:
             by_package[package].add(path)
-        for name in decls:
+        for name in item["index_declarations"]:
             by_simple[name].add(path)
             if package:
                 by_fqn[f"{package}.{name}"] = path
-        for name in callables:
+        for name in item["toplevel_callables"]:
             by_toplevel_callable[name].add(path)
     return by_fqn, by_simple, by_toplevel_callable, by_package, metadata
+
+
+def build_source_index(project_root, cache_path=None):
+    project_root = project_root.resolve()
+    cache_path = Path(cache_path).resolve() if cache_path else default_index_cache_path(project_root)
+    manifest = source_index_manifest(project_root)
+    metadata = load_cached_metadata(cache_path, project_root, manifest)
+    cache_status = "hit" if metadata is not None else "miss"
+    if metadata is None:
+        metadata = {}
+        for entry in manifest:
+            path = Path(entry["path"])
+            text = read_text(path)
+            metadata[path] = {
+                "package": package_name(text),
+                "declarations": declarations(text),
+                "index_declarations": top_level_declarations(text),
+                "toplevel_callables": sorted(toplevel_callables(text)),
+                "text": text,
+            }
+        write_cached_metadata(cache_path, project_root, manifest, metadata)
+    indices = source_indices_from_metadata(metadata)
+    return (*indices, {
+        "status": cache_status,
+        "path": str(cache_path),
+        "file_count": len(manifest),
+        "schema_version": INDEX_CACHE_SCHEMA_VERSION,
+    })
 
 
 def object_block(text, object_name):
@@ -484,12 +634,6 @@ def looks_like_project_type(token):
     return len(token) >= 10 and any(ch.islower() for ch in token) and any(ch.isupper() for ch in token[1:])
 
 
-def safe_cross_package_resolve(token):
-    if token in WEAK_CROSS_PACKAGE_NAMES:
-        return False
-    return looks_like_project_type(token)
-
-
 def toplevel_callables(text):
     """Top-level and extension functions only (column-0). Member methods are ignored."""
     names = set()
@@ -518,7 +662,12 @@ def heritage_types(text):
     names = set()
     for clause in HERITAGE_RE.findall(strip_comments(text)):
         for token in re.findall(r"\b[A-Z][A-Za-z0-9_]*\b", clause):
-            if token not in PASCAL_DENYLIST and token not in FRAMEWORK_TYPES and token not in STANDARD_TYPES:
+            if (
+                token not in PASCAL_DENYLIST
+                and token not in FRAMEWORK_TYPES
+                and token not in STANDARD_TYPES
+                and token not in GENERIC_PROJECT_SYMBOLS
+            ):
                 names.add(token)
     return names
 
@@ -552,25 +701,17 @@ def resolve_named_symbol(
         # Kuikly DSL: FriendItem { } is usually fun ViewContainer.*.FriendItem → FriendItemView
         view_alias = f"{token}View"
         alias_candidates = [item for item in sorted(by_simple.get(view_alias, set())) if item != path]
-        if len(alias_candidates) == 1:
+        same_package_alias = [
+            item for item in alias_candidates
+            if metadata[item]["package"] == current_package
+        ]
+        if len(same_package_alias) == 1:
             reason = f"{reason_prefix} dsl-builder {token} -> {view_alias}"
-            resolved.setdefault(alias_candidates[0], reason)
+            resolved.setdefault(same_package_alias[0], reason)
             edges.append(make_edge(
-                path, alias_candidates[0], "extends-dsl", reason, symbol=token, line=line,
+                path, same_package_alias[0], "extends-dsl", reason, symbol=token, line=line,
             ))
             return
-        if len(alias_candidates) > 1:
-            same_package_alias = [
-                item for item in alias_candidates
-                if metadata[item]["package"] == current_package
-            ]
-            if len(same_package_alias) == 1:
-                reason = f"{reason_prefix} dsl-builder {token} -> {view_alias}"
-                resolved.setdefault(same_package_alias[0], reason)
-                edges.append(make_edge(
-                    path, same_package_alias[0], "extends-dsl", reason, symbol=token, line=line,
-                ))
-                return
         if FRAMEWORK_UNRESOLVED_RE.match(token):
             return
         if looks_like_project_type(token) or relation in {"inherits", "acquires-module"}:
@@ -601,12 +742,17 @@ def resolve_named_symbol(
         ))
         return
 
+    # A bare Kotlin symbol cannot resolve to another package without an
+    # explicit import, alias, wildcard import or receiver/signature evidence.
+    # Global uniqueness is repository trivia, not a language-level edge.
     cross_package = external_candidates
     if len(cross_package) == 1:
-        if safe_cross_package_resolve(token):
-            reason = f"{reason_prefix} cross-package {token}"
-            resolved.setdefault(cross_package[0], reason)
-            edges.append(make_edge(path, cross_package[0], relation, reason, symbol=token, line=line))
+        if looks_like_project_type(token) or relation in {"inherits", "acquires-module"}:
+            unresolved.add(token)
+            edges.append(make_edge(
+                path, None, relation, f"cross-package symbol {token} requires import evidence",
+                symbol=token, line=line, status="unresolved", candidates=cross_package,
+            ))
         return
     if len(cross_package) > 1:
         if relation == "project-symbol" and not looks_like_project_type(token):
@@ -634,12 +780,15 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
     explicitly_imported = set()
 
     for import_path, local_name in imports_for(text):
+        # Record framework imports too. They are authoritative language-level
+        # bindings and must not be re-resolved against project declarations.
+        explicitly_imported.add(local_name)
         if import_path.startswith(FRAMEWORK_IMPORT_PREFIXES):
             continue
         if import_path.endswith(".*"):
             package = import_path[:-2]
             for candidate in by_package.get(package, set()):
-                for name in metadata[candidate]["declarations"]:
+                for name in metadata[candidate]["index_declarations"]:
                     if re.search(rf"\b{re.escape(name)}\b", body):
                         reason = f"wildcard import {package} uses {name}"
                         resolved[candidate] = reason
@@ -648,7 +797,6 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
                             symbol=name, line=line_for_token(body, name),
                         ))
             continue
-        explicitly_imported.add(local_name)
         candidate = by_fqn.get(import_path)
         if candidate and re.search(rf"\b{re.escape(local_name)}\b", body):
             reason = f"import {import_path}"
@@ -659,15 +807,69 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
             ))
         elif not candidate and not import_path.startswith(FRAMEWORK_IMPORT_PREFIXES):
             import_package = import_path.rsplit(".", 1)[0] if "." in import_path else ""
-            # Kotlin top-level functions, extension builders and properties do
-            # not appear in the class-oriented FQN index. If their package is
-            # present in the project index, retain the explicit-import
-            # contract without falsely reporting an unresolved symbol or
-            # recursively pulling every declaration from that package.
-            if import_package not in by_package:
-                unresolved.add(import_path)
+            callable_candidates = [
+                item for item in by_toplevel_callable.get(local_name, set())
+                if metadata[item]["package"] == import_package
+            ]
+            if len(callable_candidates) == 1 and re.search(rf"\b{re.escape(local_name)}\b", body):
+                reason = f"import {import_path}"
+                resolved[callable_candidates[0]] = reason
+                edges.append(make_edge(
+                    path, callable_candidates[0], "imports", reason,
+                    symbol=local_name, line=line_for_token(body, local_name),
+                ))
+            else:
+                # import package.Object.member / package.Outer.Inner: resolve
+                # the nearest importable owner instead of treating the member
+                # name as a repository-global symbol.
+                owner_fqn = import_package
+                owner = None
+                while "." in owner_fqn and owner is None:
+                    owner = by_fqn.get(owner_fqn)
+                    owner_fqn = owner_fqn.rsplit(".", 1)[0]
+                if owner and re.search(rf"\b{re.escape(local_name)}\b", body):
+                    reason = f"import owner {import_path}"
+                    resolved[owner] = reason
+                    edges.append(make_edge(
+                        path, owner, "imports-owner", reason,
+                        symbol=local_name, line=line_for_token(body, local_name),
+                    ))
+                elif import_package not in by_package:
+                    unresolved.add(import_path)
+
+    # Kotlin also permits fully-qualified references without an import. This
+    # is language evidence and must remain resolvable after removing the old
+    # repository-global uniqueness heuristic.
+    for fqn in set(QUALIFIED_TYPE_RE.findall(body)):
+        candidate = by_fqn.get(fqn)
+        if candidate and candidate != path:
+            symbol = fqn.rsplit(".", 1)[-1]
+            reason = f"fully-qualified reference {fqn}"
+            resolved[candidate] = reason
+            explicitly_imported.add(symbol)
+            edges.append(make_edge(
+                path, candidate, "fully-qualified", reason,
+                symbol=symbol, line=line_for_token(body, fqn),
+            ))
+
+    for fqn, callable_name in set(QUALIFIED_CALL_RE.findall(body)):
+        callable_package = fqn.rsplit(".", 1)[0]
+        candidates = [
+            item for item in by_toplevel_callable.get(callable_name, set())
+            if metadata[item]["package"] == callable_package
+        ]
+        if len(candidates) == 1 and candidates[0] != path:
+            reason = f"fully-qualified callable {fqn}"
+            resolved[candidates[0]] = reason
+            explicitly_imported.add(callable_name)
+            edges.append(make_edge(
+                path, candidates[0], "fully-qualified-call", reason,
+                symbol=callable_name, line=line_for_token(body, fqn),
+            ))
 
     for token in heritage_types(text):
+        if token in explicitly_imported:
+            continue
         resolve_named_symbol(
             path, token, body, metadata, by_simple,
             resolved, unresolved, ambiguous, edges,
@@ -688,28 +890,23 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
         if token.lower() in CALLABLE_DENYLIST or token in explicitly_imported:
             continue
         candidates = sorted(item for item in by_toplevel_callable.get(token, set()) if item != path)
-        if len(candidates) == 1:
-            reason = f"callable {token}"
-            resolved.setdefault(candidates[0], reason)
+        same_package = [
+            item for item in candidates
+            if metadata[item]["package"] == metadata[path]["package"]
+        ]
+        if len(same_package) == 1:
+            reason = f"callable same-package {token}"
+            resolved.setdefault(same_package[0], reason)
             edges.append(make_edge(
-                path, candidates[0], "calls", reason,
+                path, same_package[0], "calls", reason,
                 symbol=token, line=line_for_token(body, token),
             ))
-        elif len(candidates) > 1:
-            same_package = [
-                item for item in candidates
-                if metadata[item]["package"] == metadata[path]["package"]
-            ]
-            if len(same_package) == 1:
-                reason = f"callable same-package {token}"
-                resolved.setdefault(same_package[0], reason)
-                edges.append(make_edge(
-                    path, same_package[0], "calls", reason,
-                    symbol=token, line=line_for_token(body, token),
-                ))
-            # Otherwise skip: common helper names across modules stay out of ambiguous flood.
+        # Otherwise skip: a bare callable in another package requires an
+        # explicit import, which was resolved above.
 
     for token in MODULE_RE.findall(text):
+        if token in explicitly_imported:
+            continue
         resolve_named_symbol(
             path, token, body, metadata, by_simple,
             resolved, unresolved, ambiguous, edges,
@@ -752,13 +949,23 @@ def should_force_expand(dependency, next_external_depth, max_external_depth):
     return category_for(dependency) in HIGH_VALUE_CATEGORIES
 
 
-def collect_sources(source_path, project_root, max_depth, max_external_depth, max_files, include_feature, source_kind):
-    by_fqn, by_simple, by_toplevel_callable, by_package, metadata = build_source_index(project_root)
+def collect_sources(
+    source_path,
+    project_root,
+    max_depth,
+    max_external_depth,
+    max_files,
+    include_feature,
+    source_kind,
+    source_index,
+):
+    by_fqn, by_simple, by_toplevel_callable, by_package, metadata = source_index
     if source_path not in metadata:
         text = read_text(source_path)
         metadata[source_path] = {
             "package": package_name(text),
             "declarations": declarations(text),
+            "index_declarations": top_level_declarations(text),
             "toplevel_callables": sorted(toplevel_callables(text)),
             "text": text,
         }
@@ -842,6 +1049,12 @@ def collect_sources(source_path, project_root, max_depth, max_external_depth, ma
                 dependency, next_external_depth, max_external_depth,
             ):
                 queue.append(dependency)
+            elif source_kind == "component":
+                # Component collection intentionally treats a fully collected
+                # external direct dependency as a contract leaf. Recursing
+                # through that leaf's private graph is page-level ownership
+                # and was the main source of core-wide overcollection.
+                collected[dependency]["boundary_leaf"] = True
             else:
                 truncated = True
                 unexpanded.append(unexpanded_item(
@@ -865,6 +1078,7 @@ def collect_sources(source_path, project_root, max_depth, max_external_depth, ma
             "category": category_for(path),
             "package": meta["package"],
             "declarations": meta["declarations"],
+            "contract_boundary_leaf": bool(info.get("boundary_leaf")),
         })
     graph = {
         "nodes": [
@@ -965,7 +1179,118 @@ def locate_assets(asset_names, source_path, project_root):
     return results
 
 
-def find_call_sites(source_path, metadata, project_root, class_name, page_id, max_call_sites=30):
+CALL_SITE_SIGNAL_PATTERNS = {
+    "attr-config": re.compile(r"\battr\s*\{|\.attr\s*\{"),
+    "event-config": re.compile(r"\bevent\s*\{|\.event\s*\{"),
+    "imperative-ref": re.compile(r"\b(?:ref|viewRef|controller)\s*\{"),
+    "callback": re.compile(r"\b(?:onClick|onConfirm|onCancel|onDismiss|onChange|onSelect)\b"),
+    "conditional": re.compile(r"\b(?:vif|velseif|velse|when|if)\b"),
+    "collection": re.compile(r"\b(?:vfor|renderList|forEach|map)\b"),
+}
+
+
+def rank_call_site(path, text, hits):
+    signals = sorted(
+        name for name, pattern in CALL_SITE_SIGNAL_PATTERNS.items() if pattern.search(text)
+    )
+    lowered_parts = {part.lower() for part in path.parts}
+    if lowered_parts & {"demo", "demos", "sample", "samples"}:
+        signals.append("demo")
+    score = (len(hits) * 10) + (len(set(signals)) * 6)
+    if "demo" in signals:
+        score += 20
+    if path.name.endswith("Page.kt"):
+        score += 4
+    return score, sorted(set(signals))
+
+
+def call_site_excerpt(text, line, radius=3):
+    lines = text.splitlines()
+    start = max(0, int(line or 1) - radius - 1)
+    end = min(len(lines), int(line or 1) + radius)
+    return "\n".join(lines[start:end]).strip()
+
+
+def call_site_usage_block(text, start, fallback_line, max_chars=6000):
+    opening = text.find("{", start, min(len(text), start + 500))
+    if opening < 0:
+        return call_site_excerpt(text, fallback_line)
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(opening, min(len(text), opening + max_chars)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:index + 1].strip()
+    return text[start:min(len(text), start + max_chars)].strip()
+
+
+def select_representative_call_sites(candidates, limit):
+    remaining = [dict(item) for item in candidates]
+    selected = []
+    covered_signals = set()
+    while remaining and len(selected) < limit:
+        remaining.sort(
+            key=lambda item: (
+                -len(set(item["coverage_signals"]) - covered_signals),
+                -item["score"],
+                item["relative_path"],
+            )
+        )
+        chosen = remaining.pop(0)
+        chosen["selection_rank"] = len(selected) + 1
+        chosen["selection_reason"] = (
+            "maximizes uncovered public-contract usage signals, then deterministic score"
+        )
+        selected.append(chosen)
+        covered_signals.update(chosen["coverage_signals"])
+    selected_paths = {item["path"] for item in selected}
+    annotated_candidates = []
+    for item in candidates:
+        next_item = dict(item)
+        next_item["selected"] = item["path"] in selected_paths
+        annotated_candidates.append(next_item)
+    return selected, annotated_candidates
+
+
+def visible_source_terms(raw_text, caller_package, source_package, search_terms):
+    visible = set(search_terms) if caller_package == source_package else set()
+    for import_path, alias in imports_for(raw_text):
+        if import_path == f"{source_package}.*":
+            visible.update(search_terms)
+            continue
+        if not import_path.startswith(source_package + "."):
+            continue
+        imported_name = import_path.rsplit(".", 1)[-1]
+        if imported_name in search_terms:
+            visible.add(alias or imported_name)
+    return visible
+
+
+def find_call_sites(
+    source_path,
+    metadata,
+    project_root,
+    class_name,
+    page_id,
+    source_kind,
+    source_package,
+    max_call_sites=30,
+):
     search_terms = [class_name]
     if page_id and page_id != class_name:
         search_terms.append(page_id)
@@ -975,25 +1300,38 @@ def find_call_sites(source_path, metadata, project_root, class_name, page_id, ma
     for path, meta in sorted(metadata.items(), key=lambda item: str(item[0])):
         if path == source_path:
             continue
-        text = strip_comments(meta["text"])
+        raw_text = strip_comments(meta["text"])
+        text = re.sub(r"^\s*(?:package|import)\s+.*$", "", raw_text, flags=re.M)
+        visible_terms = visible_source_terms(
+            raw_text, meta.get("package") or "", source_package, search_terms
+        )
         hits = []
-        for term in sorted(set(term for term in search_terms if term)):
+        first_match_start = None
+        candidate_terms = visible_terms if source_kind == "component" else search_terms
+        for term in sorted(set(term for term in candidate_terms if term)):
             match = re.search(rf"\b{re.escape(term)}\b|\"{re.escape(term)}\"", text)
             if match:
+                if first_match_start is None:
+                    first_match_start = match.start()
                 hits.append({
                     "term": term,
                     "line": text.count("\n", 0, match.start()) + 1,
                 })
         if hits:
+            usage_block = call_site_usage_block(
+                text, first_match_start or 0, hits[0]["line"]
+            )
+            score, coverage_signals = rank_call_site(path, usage_block, hits)
             collected.append({
                 "path": str(path),
                 "relative_path": relative_path(path, project_root),
                 "category": category_for(path),
                 "hits": hits,
+                "score": score,
+                "coverage_signals": coverage_signals,
+                "evidence_excerpt": usage_block,
             })
-            if len(collected) >= max_call_sites:
-                break
-    return collected
+    return select_representative_call_sites(collected, max_call_sites)
 
 
 def augment_dependency_graph(graph, project_root, source_path, asset_locations, call_sites):
@@ -1065,7 +1403,7 @@ def augment_dependency_graph(graph, project_root, source_path, asset_locations, 
     return graph
 
 
-def write_context_bundle(output_path, source_files, metadata, analysis):
+def render_context_bundle(source_files, metadata, analysis):
     source_label = "Page" if analysis["source_kind"] == "page" else "Component"
     lines = [
         f"# Kuikly {source_label} Source Context Bundle",
@@ -1075,6 +1413,8 @@ def write_context_bundle(output_path, source_files, metadata, analysis):
         f"Requested source: `{analysis['source_path']}`",
         f"Collected Kotlin files: {len(source_files)}",
         f"Collection truncated: `{analysis['coverage']['truncated']}`",
+        f"Candidate/reachable ratio: `{analysis['coverage'].get('candidate_reachable_ratio')}`",
+        f"Context bytes: `{analysis['coverage'].get('source_context_bytes', 'calculating')}` / `{MAX_SOURCE_CONTEXT_BYTES}`",
         "",
         "Read every source section below before implementing the Taro page.",
         "",
@@ -1095,10 +1435,28 @@ def write_context_bundle(output_path, source_files, metadata, analysis):
         f"- Unexpanded dependencies: `{analysis['coverage'].get('unexpanded_dependencies', [])}`",
         f"- Unresolved assets: `{analysis['coverage'].get('unresolved_assets', [])}`",
         f"- Call-site review: `{analysis['coverage'].get('call_site_review_status')}`",
+        f"- Contract boundary review: `{analysis['coverage'].get('contract_boundary_review_status')}`",
+        f"- Contract boundary leaves: `{analysis['coverage'].get('contract_boundary_leaves', [])}`",
+        f"- Collection blockers: `{analysis['coverage'].get('collection_blockers', [])}`",
         "",
         "## Source index",
         "",
     ])
+    call_site_candidates = analysis.get("call_site_candidates") or []
+    if call_site_candidates:
+        lines.extend(["## Call-site candidate index", ""])
+        for item in call_site_candidates:
+            lines.extend([
+                (
+                    f"- `{item['relative_path']}` selected=`{item.get('selected')}` "
+                    f"score=`{item.get('score')}` signals=`{item.get('coverage_signals')}` "
+                    f"hits=`{item.get('hits')}`"
+                ),
+                "```kotlin",
+                item.get("evidence_excerpt") or "",
+                "```",
+            ])
+        lines.append("")
     for index, item in enumerate(source_files, 1):
         lines.append(f"{index}. `{item['relative_path']}` — {item['reason']}")
     for index, item in enumerate(source_files, 1):
@@ -1113,8 +1471,12 @@ def write_context_bundle(output_path, source_files, metadata, analysis):
             metadata[path]["text"].rstrip(),
             "```",
         ])
+    return "\n".join(lines) + "\n"
+
+
+def write_context_bundle(output_path, content):
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    output_path.write_text(content, encoding="utf-8")
 
 
 def main():
@@ -1129,22 +1491,34 @@ def main():
     parser.add_argument("--output", help="Optional path to write JSON analysis")
     parser.add_argument("--context-output", help="Optional Markdown bundle containing every collected Kotlin source")
     parser.add_argument("--project-root", help="Kuikly project search root; auto-detected by default")
-    parser.add_argument("--max-depth", type=int, default=6, help="Maximum recursive project-import depth")
-    parser.add_argument("--max-external-depth", type=int, default=3, help="Maximum recursion outside the page feature root")
-    parser.add_argument("--max-files", type=int, default=400, help="Safety limit for collected Kotlin files")
+    parser.add_argument("--max-depth", type=int, default=None, help="Maximum recursive project-import depth (page: 6; component: 3)")
+    parser.add_argument("--max-external-depth", type=int, default=None, help="Maximum recursion outside the page feature root (page: 3; component: 1)")
+    parser.add_argument("--max-files", type=int, default=None, help="Safety limit for collected Kotlin files (page: 400; component: 40)")
+    parser.add_argument(
+        "--index-cache",
+        help="Optional shared gzip JSON cache for the project Kotlin symbol index",
+    )
     parser.add_argument("--no-feature-files", action="store_true", help="Do not include every Kotlin file in the page feature directory")
     parser.add_argument(
         "--auto-escalate",
         dest="auto_escalate",
         action="store_true",
-        default=True,
-        help="When truncated by limits, automatically raise depth/files along the completeness ladder (default)",
+        default=None,
+        help="When truncated by limits, raise depth/files along the completeness ladder (page default; component opt-in)",
     )
     parser.add_argument(
         "--no-auto-escalate",
         dest="auto_escalate",
         action="store_false",
         help="Disable automatic limit escalation",
+    )
+    parser.add_argument(
+        "--accept-contract-boundaries",
+        action="store_true",
+        help=(
+            "Mark collected component contract leaves reviewed. Use only after checking every "
+            "listed leaf does not require private transitive behavior for this conversion."
+        ),
     )
     args = parser.parse_args()
 
@@ -1174,6 +1548,16 @@ def main():
     if source_kind == "page" and not page_match:
         raise SystemExit(f"Could not find @Page annotation in {source_path}")
 
+    default_limits = (
+        {"max_depth": 3, "max_external_depth": 1, "max_files": 40}
+        if source_kind == "component"
+        else {"max_depth": 6, "max_external_depth": 3, "max_files": 400}
+    )
+    requested_max_depth = args.max_depth if args.max_depth is not None else default_limits["max_depth"]
+    requested_max_external_depth = args.max_external_depth if args.max_external_depth is not None else default_limits["max_external_depth"]
+    requested_max_files = args.max_files if args.max_files is not None else default_limits["max_files"]
+    auto_escalate = args.auto_escalate if args.auto_escalate is not None else source_kind == "page"
+
     raw_page_id = page_match.group(1).strip() if page_match else class_match.group(1)
     page_id = (
         normalize_page_id(raw_page_id, source_path, project_root)
@@ -1189,10 +1573,13 @@ def main():
         and source_kind == "page"
         and not demo_or_sample_path
     )
-    max_depth = args.max_depth
-    max_external_depth = args.max_external_depth
-    max_files = args.max_files
+    max_depth = requested_max_depth
+    max_external_depth = requested_max_external_depth
+    max_files = requested_max_files
     escalation_steps = []
+    source_index_result = build_source_index(project_root, args.index_cache)
+    source_index = source_index_result[:5]
+    source_index_cache = source_index_result[5]
     while True:
         source_files, metadata, unresolved_symbols, ambiguous_symbols, unexpanded_dependencies, dependency_graph, truncated = collect_sources(
             source_path,
@@ -1202,8 +1589,9 @@ def main():
             max_files,
             include_feature_files,
             source_kind,
+            source_index,
         )
-        if not args.auto_escalate or not collection_limit_blocked(truncated, unexpanded_dependencies):
+        if not auto_escalate or not collection_limit_blocked(truncated, unexpanded_dependencies):
             break
         nxt = next_escalation_limits(max_depth, max_external_depth, max_files)
         if not nxt:
@@ -1222,16 +1610,37 @@ def main():
         max_depth = nxt["max_depth"]
         max_external_depth = nxt["max_external_depth"]
         max_files = nxt["max_files"]
+    forward_source_files = list(source_files)
     feature_root = find_feature_root(source_path)
     feature_source_files = [
-        item for item in source_files
+        item for item in forward_source_files
         if Path(item["path"]) == feature_root or feature_root in Path(item["path"]).parents
     ]
-    external_source_files = [item for item in source_files if item not in feature_source_files]
+    external_source_files = [item for item in forward_source_files if item not in feature_source_files]
+    contract_boundary_leaves = [
+        {
+            "path": item["path"],
+            "reason": item["reason"],
+            "depth": item["depth"],
+            "external_depth": item["external_depth"],
+            "disposition": "collected-contract-leaf",
+            "promotion_rule": (
+                "expand when conversion depends on private state, side effects, error/settle order, "
+                "platform implementation, or behavior not stated by the public source contract"
+            ),
+        }
+        for item in external_source_files
+        if item.get("contract_boundary_leaf")
+    ]
+    contract_boundary_review_status = (
+        "reviewed" if contract_boundary_leaves and args.accept_contract_boundaries
+        else "required-missing" if contract_boundary_leaves
+        else "not-required"
+    )
     # Shared dependencies stay in the source bundle, but their private state must not
     # masquerade as state owned by the requested business page.
     aggregate, flags = aggregate_analysis(feature_source_files, metadata)
-    dependency_aggregate, dependency_flags = aggregate_analysis(source_files, metadata)
+    dependency_aggregate, dependency_flags = aggregate_analysis(forward_source_files, metadata)
     for key, value in dependency_flags.items():
         flags[key] = flags.get(key, False) or value
     custom_components = sorted(set(aggregate["components"]) - BUILTIN_COMPONENTS)
@@ -1240,8 +1649,34 @@ def main():
         item for item in asset_locations
         if item.get("status") in {"unresolved", "ambiguous"}
     ]
-    call_sites = find_call_sites(source_path, metadata, project_root, class_match.group(1), page_id, max_call_sites=50)
+    call_site_limit = COMPONENT_REPRESENTATIVE_CALL_SITES if source_kind == "component" else 30
+    call_sites, call_site_candidates = find_call_sites(
+        source_path,
+        metadata,
+        project_root,
+        class_match.group(1),
+        page_id,
+        source_kind,
+        metadata[source_path]["package"],
+        max_call_sites=call_site_limit,
+    )
     dependency_graph = augment_dependency_graph(dependency_graph, project_root, source_path, asset_locations, call_sites)
+    existing_source_paths = {item["path"] for item in source_files}
+    for call_site in call_sites:
+        if call_site["path"] in existing_source_paths:
+            continue
+        source_files.append({
+            "path": call_site["path"],
+            "relative_path": call_site["relative_path"],
+            "depth": "reverse",
+            "external_depth": "reverse",
+            "reason": f"representative call-site rank {call_site['selection_rank']}",
+            "category": "call-site",
+            "package": metadata[Path(call_site["path"])]["package"],
+            "declarations": metadata[Path(call_site["path"])]["declarations"],
+            "contract_boundary_leaf": False,
+        })
+        existing_source_paths.add(call_site["path"])
 
     # 收集候选集用于查漏，入口可达集才允许进入语义、组件和映射阶段。
     # 同 feature 文件不会仅因目录相同而自动成为页面运行依赖。
@@ -1283,6 +1718,7 @@ def main():
             if candidate and candidate in file_nodes:
                 reachable.add(candidate)
 
+    selected_call_sites_by_path = {item["path"]: item for item in call_sites}
     entry_reachable_source_files = []
     for item in source_files:
         next_item = dict(item)
@@ -1294,6 +1730,13 @@ def main():
             next_item["reachability_path"] = []
         elif path_value in reachability_parents:
             next_item["reachability_path"] = [reachability_parents[path_value]]
+        elif path_value in selected_call_sites_by_path:
+            next_item["reachability_path"] = [{
+                "from": path_value,
+                "relation": "called-by",
+                "symbol": selected_call_sites_by_path[path_value]["hits"][0]["term"],
+                "source_line": selected_call_sites_by_path[path_value]["hits"][0]["line"],
+            }]
         else:
             next_item["reachability_path"] = []
         if path_value in reachable:
@@ -1331,9 +1774,9 @@ def main():
     entry_truncated = bool(entry_unexpanded_dependencies)
     requires_call_site_review = source_kind == "component" or bool(aggregate["params"]) or bool(aggregate["events"])
     call_site_review_status = (
-        "required-found-candidates" if requires_call_site_review and call_sites
+        "required-selected-representatives" if requires_call_site_review and call_sites
         else "required-missing" if requires_call_site_review
-        else "optional-found-candidates" if call_sites
+        else "optional-selected-representatives" if call_sites
         else "not-required"
     )
     source_text = metadata[source_path]["text"]
@@ -1358,6 +1801,53 @@ def main():
             "navigation_calls": navigation_calls,
         },
     }
+
+    forward_paths = {item["path"] for item in forward_source_files}
+    forward_reachable_count = sum(
+        1 for item in entry_reachable_source_files if item["path"] in forward_paths
+    )
+    candidate_count = len(forward_source_files)
+    candidate_reachable_ratio = round(
+        candidate_count / max(1, forward_reachable_count), 3
+    )
+    collection_blockers = []
+    ratio_limit_count = max(
+        MIN_CANDIDATES_FOR_RATIO_GATE,
+        int(max(1, forward_reachable_count) * MAX_CANDIDATE_REACHABLE_RATIO),
+    )
+    if candidate_count > ratio_limit_count:
+        collection_blockers.append({
+            "kind": "candidate-reachable-ratio-exceeded",
+            "candidate_count": candidate_count,
+            "entry_reachable_count": forward_reachable_count,
+            "ratio": candidate_reachable_ratio,
+            "max_ratio": MAX_CANDIDATE_REACHABLE_RATIO,
+            "next_action": (
+                "remove files without confirmed dependency edges from the full-source bundle; "
+                "keep them as indexed candidates only"
+            ),
+        })
+    all_call_site_signals = {
+        signal
+        for item in call_site_candidates
+        for signal in item.get("coverage_signals") or []
+    }
+    selected_call_site_signals = {
+        signal
+        for item in call_sites
+        for signal in item.get("coverage_signals") or []
+    }
+    call_site_signal_gaps = sorted(all_call_site_signals - selected_call_site_signals)
+    if source_kind == "component" and call_site_signal_gaps:
+        collection_blockers.append({
+            "kind": "representative-call-site-coverage-incomplete",
+            "missing_signals": call_site_signal_gaps,
+            "selected_limit": COMPONENT_REPRESENTATIVE_CALL_SITES,
+            "next_action": (
+                "review candidate excerpts and adjust representative ranking or explicitly "
+                "classify uncovered usage modes before Gate A"
+            ),
+        })
 
     analysis = {
         "page_profile": page_profile,
@@ -1384,23 +1874,39 @@ def main():
         "assets": asset_locations,
         "urls": aggregate["urls"],
         "source_files": source_files,
-        "candidate_source_files": source_files,
+        "candidate_source_files": forward_source_files,
         "entry_reachable_source_files": entry_reachable_source_files,
         "dependency_graph": dependency_graph,
         "call_sites": call_sites,
+        "call_site_candidates": call_site_candidates,
         "dependency_summary": dependency_aggregate,
         "coverage": {
             "collected_file_count": len(source_files),
             "entry_reachable_file_count": len(entry_reachable_source_files),
+            "forward_entry_reachable_file_count": forward_reachable_count,
+            "candidate_reachable_ratio": candidate_reachable_ratio,
+            "candidate_reachable_ratio_limit": MAX_CANDIDATE_REACHABLE_RATIO,
+            "collection_blockers": collection_blockers,
+            "source_context_limit_bytes": MAX_SOURCE_CONTEXT_BYTES,
+            "source_index_cache": source_index_cache,
+            "representative_call_site_limit": call_site_limit,
+            "call_site_candidate_count": len(call_site_candidates),
+            "selected_call_site_count": len(call_sites),
+            "call_site_signal_gaps": call_site_signal_gaps,
             "feature_file_count": len(feature_source_files),
             "external_dependency_file_count": len(external_source_files),
+            "contract_boundary_leaves": contract_boundary_leaves,
+            "contract_boundary_review_status": contract_boundary_review_status,
+            "contract_boundaries_accepted": bool(
+                contract_boundary_leaves and args.accept_contract_boundaries
+            ),
             "max_depth": max_depth,
             "max_external_depth": max_external_depth,
             "max_files": max_files,
-            "requested_max_depth": args.max_depth,
-            "requested_max_external_depth": args.max_external_depth,
-            "requested_max_files": args.max_files,
-            "auto_escalate": bool(args.auto_escalate),
+            "requested_max_depth": requested_max_depth,
+            "requested_max_external_depth": requested_max_external_depth,
+            "requested_max_files": requested_max_files,
+            "auto_escalate": bool(auto_escalate),
             "escalation_steps": escalation_steps,
             "included_feature_files": include_feature_files,
             "requires_call_site_review": requires_call_site_review,
@@ -1418,6 +1924,8 @@ def main():
                 and not entry_unexpanded_dependencies
                 and not unresolved_assets
                 and call_site_review_status != "required-missing"
+                and contract_boundary_review_status != "required-missing"
+                and not collection_blockers
             ),
         },
         "unsupported_hints": {
@@ -1427,6 +1935,30 @@ def main():
         },
     }
 
+    context_content = ""
+    for _ in range(3):
+        context_content = render_context_bundle(source_files, metadata, analysis)
+        context_bytes = len(context_content.encode("utf-8"))
+        analysis["coverage"]["source_context_bytes"] = context_bytes
+        context_blockers = [
+            item
+            for item in analysis["coverage"]["collection_blockers"]
+            if item.get("kind") != "source-context-too-large"
+        ]
+        if context_bytes > MAX_SOURCE_CONTEXT_BYTES:
+            context_blockers.append({
+                "kind": "source-context-too-large",
+                "actual_bytes": context_bytes,
+                "max_bytes": MAX_SOURCE_CONTEXT_BYTES,
+                "next_action": (
+                    "shrink the full-source bundle to entry-reachable files and selected "
+                    "contract evidence without dropping dependency-graph candidates"
+                ),
+            })
+        analysis["coverage"]["collection_blockers"] = context_blockers
+        if context_blockers:
+            analysis["coverage"]["complete_enough_to_claim_full_context"] = False
+
     payload = json.dumps(analysis, ensure_ascii=False, indent=2)
     if args.output:
         output_path = Path(args.output).resolve()
@@ -1435,7 +1967,7 @@ def main():
     else:
         print(payload)
     if args.context_output:
-        write_context_bundle(Path(args.context_output).resolve(), source_files, metadata, analysis)
+        write_context_bundle(Path(args.context_output).resolve(), context_content)
 
 
 if __name__ == "__main__":

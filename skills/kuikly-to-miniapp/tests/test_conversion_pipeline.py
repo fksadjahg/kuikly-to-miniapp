@@ -122,7 +122,63 @@ class ConversionPipelineTest(unittest.TestCase):
                 if key.endswith("_coverage"):
                     self.assertEqual(value, GOLDEN["expected_coverage"], key)
 
+    def test_component_coverage_follows_compiled_using_components_recursively(self):
+        spec = importlib.util.spec_from_file_location(
+            "recursive_component_coverage", SCRIPTS / "compare_component_coverage.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="compiled-component-graph-") as temp_value:
+            root = Path(temp_value)
+            page = root / "package-demo/pages/demo"
+            component = root / "package-demo/components/action-sheet"
+            page.mkdir(parents=True)
+            component.mkdir(parents=True)
+            (root / "app.json").write_text("{}", encoding="utf-8")
+            (page / "index.json").write_text(json.dumps({
+                "usingComponents": {"action-sheet": "../../components/action-sheet/index"},
+            }), encoding="utf-8")
+            (component / "index.json").write_text(json.dumps({
+                "component": True,
+                "usingComponents": {"action-sheet-badge": "./badge"},
+            }), encoding="utf-8")
+            (component / "badge.json").write_text(
+                json.dumps({"component": True}), encoding="utf-8"
+            )
+            self.assertEqual(
+                module.compiled_components(page),
+                {"action-sheet", "action-sheet-badge"},
+            )
+
     def test_gate_b_accepts_planned_targets_without_implementation_evidence(self):
+        spec = importlib.util.spec_from_file_location(
+            "component_conversion_audit",
+            SCRIPTS / "internal" / "conversion_audit.py",
+        )
+        audit_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit_module)
+        failures = audit_module.validate_source_analysis_quality({
+            "analysis_status": "complete",
+            "identity": {"kind": "component"},
+            "source_coverage": {
+                "truncated": False,
+                "unexpanded_dependencies": [],
+                "ambiguous_project_symbols": [],
+                "unresolved_assets": [],
+            },
+            "params": [],
+            "state": [{"id": "state.SampleAttr.title", "owner": "SampleAttr"}],
+            "events": [{"id": "event.Sample.click"}],
+            "view_tree": {"roots": [{"source_id": "component.Sample.View.1"}]},
+            "execution_edges": [{"from": "event.Sample.click", "to": "state.SampleAttr.title"}],
+            "analysis_blockers": [],
+            "unresolved": [],
+        })
+        self.assertNotIn(
+            "component source analysis has no per-field params/Attr inventory",
+            failures,
+        )
+
         with tempfile.TemporaryDirectory(prefix="kuikly-gate-plan-") as temp_value:
             temp = Path(temp_value)
             source_id = "component.sample.friend_card.8"
@@ -544,19 +600,18 @@ export default class SamplePage {
             target = miniapp_root / "src" / "package-list" / "pages" / "sample"
             index_jsx = target.joinpath("index.jsx").read_text(encoding="utf-8")
             self.assertTrue(target.joinpath("index.scss").is_file())
-            self.assertTrue(target.joinpath("conversion-report.json").is_file())
             self.assertTrue(target.joinpath("conversion-report.md").is_file())
+            self.assertFalse(target.joinpath("conversion-report.json").exists())
             self.assertIn("尚未解析的 Kuikly 组件", index_jsx)
             self.assertNotIn("Unresolved Kuikly components", index_jsx)
             self.assertIn("'pages/sample/index'", app_file.read_text(encoding="utf-8"))
 
     def test_documented_gate_b_command_includes_component_inventory(self):
-        staged_reading = (
-            ROOT / "references" / "workflow" / "staged-reading.md"
+        generation_gates = (
+            ROOT / "references" / "workflow" / "generation-gates.md"
         ).read_text(encoding="utf-8")
-        gate_command = staged_reading.split(
-            "python3 scripts/enforce_generation_gates.py", 1
-        )[1].split("```", 1)[0]
+        stage_plan = generation_gates.index("--stage plan")
+        gate_command = generation_gates[stage_plan:stage_plan + 600]
         self.assertIn("--component-inventory", gate_command)
 
     def test_gate_c_rejects_ui_pass_without_screenshot_or_static_matrix(self):
@@ -743,6 +798,173 @@ export default class SamplePage {
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("expected=112", result.stdout)
 
+    def test_inline_pixel_values_preserve_px_and_reject_rpx(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-inline-unit-") as temp_value:
+            temp = Path(temp_value)
+            target = temp / "target"
+            target.mkdir()
+            miniapp = temp / "miniapp"
+            (miniapp / "config").mkdir(parents=True)
+            (miniapp / "config/index.js").write_text(
+                "module.exports = { designWidth: 750 };\n", encoding="utf-8"
+            )
+            (target / "index.jsx").write_text(
+                "<Text style={{ width: toPx(width), fontSize: toPx(size) }}>按钮</Text>\n",
+                encoding="utf-8",
+            )
+            analysis = {
+                "view_tree": {"roots": [{
+                    "id": "ui.Button.Text", "children": [], "conditions": [],
+                    "content_inputs": [{"kind": "text", "expression": "按钮"}],
+                }]},
+                "visual_constraints": [{
+                    "id": "visual.ui.Button.Text.fontSize",
+                    "constraint": "fontSize",
+                    "source_value": "20",
+                }, {
+                    "id": "visual.ui.Button.Text.width",
+                    "constraint": "width",
+                    "source_value": "40",
+                }],
+            }
+            matrix = {"rows": [{
+                "source_id": "ui.Button.Text",
+                "target_file": "index.jsx",
+                "target_locator": "fontSize: toPx",
+                "content": [{"target_expression": "按钮"}],
+            }, {
+                "source_id": "visual.ui.Button.Text.fontSize",
+                "target_file": "index.jsx",
+                "target_locator": "fontSize: toPx",
+                "target_expression": "fontSize: toPx",
+                "target_property": "fontSize",
+                "target_value": "20px",
+                "render_channel": "jsx-inline",
+                "source_semantic": "font-metric",
+                "conversion": "scaled",
+            }, {
+                "source_id": "visual.ui.Button.Text.width",
+                "target_file": "index.jsx",
+                "target_locator": "width: toPx",
+                "target_expression": "width: toPx",
+                "target_property": "width",
+                "target_value": "40px",
+                "render_channel": "jsx-inline",
+                "source_semantic": "geometry",
+                "conversion": "scaled",
+            }]}
+            analysis_path = temp / "analysis.json"
+            matrix_path = temp / "matrix.json"
+            output = temp / "validation.json"
+            analysis_path.write_text(json.dumps(analysis), encoding="utf-8")
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+            passed = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+
+            matrix["rows"][2]["target_value"] = "80rpx"
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+            failed = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("requires px", failed.stdout)
+
+            matrix["rows"][2]["target_value"] = "40px"
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+            (target / "index.jsx").write_text(
+                "<Text style={{ width: toPx(width), fontSize: toPx(size) }}>按钮</Text>\n"
+                "const legacyUnit = '20rpx';\n",
+                encoding="utf-8",
+            )
+            forbidden = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertNotEqual(forbidden.returncode, 0)
+            self.assertIn("forbidden rpx literal", forbidden.stdout)
+
+    def test_ui_matrix_can_verify_imported_component_inside_miniapp_root(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-component-matrix-") as temp_value:
+            temp = Path(temp_value)
+            miniapp = temp / "miniapp"
+            target = miniapp / "src/package-demo/pages/demo"
+            component = miniapp / "src/package-demo/components/card"
+            (miniapp / "config").mkdir(parents=True)
+            target.mkdir(parents=True)
+            component.mkdir(parents=True)
+            (miniapp / "config/index.js").write_text(
+                "module.exports = { designWidth: 750 };\n", encoding="utf-8"
+            )
+            (target / "index.jsx").write_text(
+                "<View className='demo'><Card /></View>\n", encoding="utf-8"
+            )
+            (component / "index.jsx").write_text(
+                "<View className='card'>卡片</View>\n", encoding="utf-8"
+            )
+            (component / "index.scss").write_text(
+                ".card { height: 112px; }\n", encoding="utf-8"
+            )
+            analysis = {
+                "view_tree": {"roots": [{
+                    "id": "ui.Card", "children": [], "conditions": [],
+                    "content_inputs": [{"kind": "text", "expression": "卡片"}],
+                }]},
+                "visual_constraints": [{
+                    "id": "visual.ui.Card.height", "constraint": "height",
+                    "expression": "height(56f)",
+                }],
+            }
+            matrix = {"rows": [{
+                "source_id": "ui.Card", "kind": "node",
+                "target_file": "src/package-demo/components/card/index.jsx",
+                "target_locator": "className='card'",
+                "content": [{"target_expression": "卡片"}],
+            }, {
+                "source_id": "visual.ui.Card.height",
+                "target_file": "src/package-demo/components/card/index.scss",
+                "target_locator": ".card", "target_property": "height",
+                "target_value": "112px", "conversion": "scaled",
+            }, {
+                "source_id": "demo.host", "kind": "node",
+                "target_file": "index.jsx", "target_locator": "className='demo'",
+            }]}
+            analysis_path = temp / "analysis.json"
+            matrix_path = temp / "matrix.json"
+            output = temp / "validation.json"
+            analysis_path.write_text(json.dumps(analysis), encoding="utf-8")
+            matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
+            passed = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+
+    def test_target_build_app_graph_contains_only_requested_page(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        config = json.loads(module.app_config(
+            Path("package-demo/pages/button/index.jsx"), "page"
+        ))
+        self.assertEqual(config["pages"], ["__kuikly_target__/index"])
+        self.assertEqual(config["subPackages"], [{
+            "root": "package-demo", "pages": ["pages/button/index"],
+        }])
+
     def test_parity_accepts_passed_static_ui_matrix_without_screenshot(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-parity-") as temp_value:
             temp = Path(temp_value)
@@ -784,7 +1006,11 @@ export default class SamplePage {
     def test_gate_c_runtime_unavailable_reports_static_only(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-gate-c-") as temp_value:
             temp = Path(temp_value)
-            (temp / "index.jsx").write_text(
+            target = temp / "target"
+            compiled = temp / "compiled"
+            target.mkdir()
+            compiled.mkdir()
+            (target / "index.jsx").write_text(
                 """// Kuikly 来源：测试页面
 import Taro from '@tarojs/taro'
 import { View } from '@tarojs/components'
@@ -795,7 +1021,7 @@ export default function SamplePage() {
 """,
                 encoding="utf-8",
             )
-            (temp / "index.scss").write_text(
+            (target / "index.scss").write_text(
                 ".row { height: 112px; }\n", encoding="utf-8"
             )
             analysis = {
@@ -875,14 +1101,14 @@ export default function SamplePage() {
             }
             for name, value in documents.items():
                 (temp / name).write_text(json.dumps(value), encoding="utf-8")
-            (temp / "index.wxml").write_text("<view>好友</view>\n", encoding="utf-8")
+            (compiled / "index.wxml").write_text("<view>好友</view>\n", encoding="utf-8")
             self.write_build_evidence(
                 temp / "build-evidence.json",
                 temp,
-                [temp / "index.jsx", temp / "index.scss"],
-                [temp / "index.wxml"],
+                [target / "index.jsx", target / "index.scss"],
+                [compiled / "index.wxml"],
             )
-            result = self.run_script_raw(
+            gate_args = (
                 "enforce_delivery_gates.py",
                 "--source-analysis", temp / "analysis.json",
                 "--mapping", temp / "mapping.json",
@@ -892,16 +1118,23 @@ export default function SamplePage() {
                 "--interaction-contracts", temp / "interactions.json",
                 "--miniapp-root", MINIAPP_ROOT,
                 "--build-evidence", temp / "build-evidence.json",
-                "--target", temp,
-                "--compiled-target", temp,
+                "--target", target,
+                "--compiled-target", compiled,
                 "--report-out", temp / "gate-c.json",
                 "--runtime-unavailable",
             )
+            result = self.run_script_raw(*gate_args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             gate = json.loads((temp / "gate-c.json").read_text(encoding="utf-8"))
             self.assertTrue(gate["passed"])
             self.assertEqual(gate["validation_scope"], "static-only")
             self.assertTrue(gate["runtime_pending"])
+            second = self.run_script_raw(*gate_args)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            reused = json.loads((temp / "gate-c.json").read_text())["validator_reuse"]
+            self.assertTrue(reused["pre_delivery_source"])
+            self.assertTrue(reused["ui_source_target"])
+            self.assertFalse(reused["parity_three_step"])
 
     def test_render_scope_requires_default_for_object_props(self):
         with tempfile.TemporaryDirectory(prefix="taro-object-prop-") as temp_value:
@@ -1204,7 +1437,9 @@ print(json.dumps([{
             self.assertEqual(len(draft["regions"]), 3)
             ui_task = next(item for item in graph["tasks"] if item["id"] == "ui-components")
             self.assertTrue(ui_task["output_file"].endswith("parallel/ui-components/ui-outline.json"))
-            self.assertTrue(any(item.endswith("kotlin-ast.json") for item in ui_task["inputs"]))
+            self.assertTrue(any(item.endswith("planning-brief.json") for item in ui_task["inputs"]))
+            self.assertFalse(any(item.endswith("kotlin-ast.json") for item in ui_task["inputs"]))
+            self.assertLessEqual(ui_task["input_bytes"], 256 * 1024)
 
     def test_ui_outline_requires_source_review_then_accepts_primary_regions(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-ui-outline-") as temp_value:
@@ -1347,6 +1582,248 @@ print(json.dumps([{
             unresolved_ids = {item["id"] for item in semantic["unresolved"]}
             self.assertNotIn(close_route["id"], unresolved_ids)
             self.assertNotIn(router_module["id"], unresolved_ids)
+
+    def test_component_collector_defaults_are_bounded_and_import_aware(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-component-collector-") as temp_value:
+            temp = Path(temp_value)
+            component = temp / "component"
+            business = temp / "business"
+            component.mkdir()
+            business.mkdir()
+            source = component / "EntryView.kt"
+            source.write_text(
+                "package component\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "import com.tencent.kuikly.core.module.Module\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>() {\n"
+                "  val frameworkModule: Module? = null\n"
+                "  fun body() { localHelper() }\n"
+                "}\n"
+                "class EntryAttr\n"
+                "class EntryEvent\n",
+                encoding="utf-8",
+            )
+            (component / "LocalHelper.kt").write_text(
+                "package component\nfun localHelper() = Unit\n", encoding="utf-8"
+            )
+            (business / "Workbench.kt").write_text(
+                "package business\nclass Workbench { class Module }\n",
+                encoding="utf-8",
+            )
+            (business / "ForeignCallable.kt").write_text(
+                "package business\nfun unrelatedCall() = Unit\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            coverage = analysis["coverage"]
+            self.assertEqual(coverage["requested_max_depth"], 3)
+            self.assertEqual(coverage["requested_max_external_depth"], 1)
+            self.assertEqual(coverage["requested_max_files"], 40)
+            self.assertFalse(coverage["auto_escalate"])
+            reachable = {
+                Path(item["path"]).name
+                for item in analysis["entry_reachable_source_files"]
+            }
+            self.assertEqual(reachable, {"EntryView.kt", "LocalHelper.kt"})
+            self.assertNotIn("Workbench.kt", reachable)
+            self.assertFalse(any(
+                edge.get("symbol") == "Module" and edge.get("to")
+                for edge in analysis["dependency_graph"]["edges"]
+            ))
+
+    def test_collector_does_not_resolve_unique_cross_package_callable_without_import(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-callable-edge-") as temp_value:
+            temp = Path(temp_value)
+            entry_dir = temp / "entry"
+            other_dir = temp / "other"
+            entry_dir.mkdir()
+            other_dir.mkdir()
+            source = entry_dir / "EntryView.kt"
+            source.write_text(
+                "package entry\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>() {\n"
+                "  fun body() { uniqueForeignHelper() }\n"
+                "}\nclass EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            (other_dir / "Foreign.kt").write_text(
+                "package other\nfun uniqueForeignHelper() = Unit\n", encoding="utf-8"
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            reachable = {
+                Path(item["path"]).name
+                for item in analysis["entry_reachable_source_files"]
+            }
+            self.assertEqual(reachable, {"EntryView.kt"})
+
+    def test_component_contract_boundaries_require_explicit_review(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-contract-boundary-") as temp_value:
+            temp = Path(temp_value)
+            component = temp / "component"
+            shared = temp / "shared"
+            consumer = temp / "consumer"
+            component.mkdir()
+            shared.mkdir()
+            consumer.mkdir()
+            source = component / "EntryView.kt"
+            source.write_text(
+                "package component\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "import shared.ForeignConfig\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>() {\n"
+                "  val config: ForeignConfig? = null\n"
+                "}\nclass EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            (shared / "ForeignConfig.kt").write_text(
+                "package shared\nclass ForeignConfig\n", encoding="utf-8"
+            )
+            (consumer / "Caller.kt").write_text(
+                "package consumer\nimport component.EntryView\nfun useEntry() = EntryView()\n",
+                encoding="utf-8",
+            )
+
+            results = {}
+            for label, extra in (("default", ()), ("reviewed", ("--accept-contract-boundaries",))):
+                output = temp / f"{label}.json"
+                result = self.run_script_raw(
+                    "analyze_kuikly_page.py", source,
+                    "--project-root", temp,
+                    "--output", output,
+                    *extra,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                results[label] = json.loads(output.read_text(encoding="utf-8"))["coverage"]
+
+            self.assertEqual(
+                [Path(item["path"]).name for item in results["default"]["contract_boundary_leaves"]],
+                ["ForeignConfig.kt"],
+            )
+            self.assertEqual(results["default"]["contract_boundary_review_status"], "required-missing")
+            self.assertFalse(results["default"]["complete_enough_to_claim_full_context"])
+            self.assertEqual(results["reviewed"]["contract_boundary_review_status"], "reviewed")
+            self.assertTrue(results["reviewed"]["contract_boundaries_accepted"])
+
+    def test_collector_preserves_kotlin_legal_cross_package_resolution_paths(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-legal-resolution-") as temp_value:
+            temp = Path(temp_value)
+            other = temp / "other"
+            entries = temp / "entries"
+            other.mkdir()
+            entries.mkdir()
+            (other / "Foreign.kt").write_text(
+                "package other\n"
+                "class ForeignType\n"
+                "object ForeignObject { fun member() = Unit }\n"
+                "fun foreignHelper() = Unit\n",
+                encoding="utf-8",
+            )
+            cases = {
+                "ExplicitImportView": (
+                    "import other.ForeignType\n",
+                    "ForeignType()",
+                ),
+                "AliasImportView": (
+                    "import other.ForeignType as AliasedType\n",
+                    "AliasedType()",
+                ),
+                "WildcardImportView": (
+                    "import other.*\n",
+                    "ForeignType()",
+                ),
+                "FullyQualifiedView": (
+                    "",
+                    "other.ForeignType(); other.foreignHelper()",
+                ),
+                "TopLevelImportView": (
+                    "import other.foreignHelper\n",
+                    "foreignHelper()",
+                ),
+                "ObjectMemberImportView": (
+                    "import other.ForeignObject.member\n",
+                    "member()",
+                ),
+            }
+            for class_name, (extra_import, expression) in cases.items():
+                source = entries / f"{class_name}.kt"
+                source.write_text(
+                    "package entries\n"
+                    "import com.tencent.kuikly.core.base.ComposeView\n"
+                    f"{extra_import}"
+                    f"class {class_name} : ComposeView<EntryAttr, EntryEvent>() {{\n"
+                    f"  fun body() {{ {expression} }}\n"
+                    "}\nclass EntryAttr\nclass EntryEvent\n",
+                    encoding="utf-8",
+                )
+                output = temp / f"{class_name}.json"
+                result = self.run_script_raw(
+                    "analyze_kuikly_page.py", source,
+                    "--project-root", temp,
+                    "--output", output,
+                )
+                self.assertEqual(result.returncode, 0, f"{class_name}: {result.stderr}")
+                analysis = json.loads(output.read_text(encoding="utf-8"))
+                reachable = {
+                    Path(item["path"]).name
+                    for item in analysis["entry_reachable_source_files"]
+                }
+                self.assertIn("Foreign.kt", reachable, class_name)
+
+    def test_page_and_component_collector_defaults_are_isolated(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-collector-defaults-") as temp_value:
+            temp = Path(temp_value)
+            page = temp / "SamplePage.kt"
+            component = temp / "SampleView.kt"
+            page.write_text(
+                "package sample\n"
+                "import com.tencent.kuikly.core.annotations.Page\n"
+                "@Page(\"Sample\")\n"
+                "class SamplePage : BasePager()\n",
+                encoding="utf-8",
+            )
+            component.write_text(
+                "package sample\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "class SampleView : ComposeView<SampleAttr, SampleEvent>()\n"
+                "class SampleAttr\nclass SampleEvent\n",
+                encoding="utf-8",
+            )
+            outputs = {}
+            for kind, source in (("page", page), ("component", component)):
+                output = temp / f"{kind}.json"
+                result = self.run_script_raw(
+                    "analyze_kuikly_page.py", source,
+                    "--source-kind", kind,
+                    "--project-root", temp,
+                    "--output", output,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs[kind] = json.loads(output.read_text(encoding="utf-8"))["coverage"]
+            self.assertEqual(
+                [outputs["page"]["requested_max_depth"], outputs["page"]["requested_max_external_depth"], outputs["page"]["requested_max_files"]],
+                [6, 3, 400],
+            )
+            self.assertTrue(outputs["page"]["auto_escalate"])
+            self.assertEqual(
+                [outputs["component"]["requested_max_depth"], outputs["component"]["requested_max_external_depth"], outputs["component"]["requested_max_files"]],
+                [3, 1, 40],
+            )
+            self.assertFalse(outputs["component"]["auto_escalate"])
 
     def test_static_demo_supervisor_skips_parallel_task_split(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-task-graph-") as temp_value:
@@ -1674,6 +2151,160 @@ class Page {
                 for item in inventory["components"]
             ))
 
+    def test_component_semantics_excludes_representative_call_site_business(self):
+        spec = importlib.util.spec_from_file_location(
+            "component_source_semantics", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        collector = {
+            "source_kind": "component",
+            "entry_reachable_source_files": [
+                {
+                    "path": "/source/ActionSheet.kt",
+                    "category": "component",
+                    "depth": 0,
+                    "reachability_path": [],
+                },
+                {
+                    "path": "/source/Badge.kt",
+                    "category": "component",
+                    "depth": 1,
+                    "reachability_path": [{"relation": "imports"}],
+                },
+                {
+                    "path": "/callers/PublishGoodsActionSheet.kt",
+                    "category": "call-site",
+                    "depth": "reverse",
+                    "reachability_path": [{"relation": "called-by"}],
+                },
+            ],
+        }
+        self.assertEqual(
+            module.relevant_source_paths(collector),
+            {"/source/ActionSheet.kt", "/source/Badge.kt"},
+        )
+
+    def test_component_ast_excludes_representative_call_site_business(self):
+        with tempfile.TemporaryDirectory() as raw_temp:
+            temp = Path(raw_temp)
+            source_dir = temp / "source"
+            callers_dir = temp / "callers"
+            source_dir.mkdir()
+            callers_dir.mkdir()
+            entry = source_dir / "ActionSheet.kt"
+            dependency = source_dir / "Badge.kt"
+            caller = callers_dir / "PublishGoodsActionSheet.kt"
+            entry.write_text(
+                "class ActionSheet : ComposeView<Any, Any>() {\n"
+                "  override fun body(): ViewBuilder = { View { Badge { } } }\n"
+                "}\n"
+            )
+            dependency.write_text(
+                "class Badge : ComposeView<Any, Any>() {\n"
+                "  override fun body(): ViewBuilder = { Text { } }\n"
+                "}\n"
+            )
+            caller.write_text(
+                "class PublishGoodsActionSheet : ComposeView<Any, Any>() {\n"
+                "  override fun body(): ViewBuilder = { ActionSheet { } }\n"
+                "}\n"
+            )
+            collector_path = temp / "collector.json"
+            collector_path.write_text(json.dumps({
+                "source_kind": "component",
+                "entry_reachable_source_files": [
+                    {"path": str(entry), "category": "component", "depth": 0},
+                    {"path": str(dependency), "category": "component", "depth": 1},
+                    {
+                        "path": str(caller),
+                        "category": "call-site",
+                        "depth": "reverse",
+                        "reachability_path": [{"relation": "called-by"}],
+                    },
+                ],
+            }))
+            ast_path = temp / "ast.json"
+            inventory_path = temp / "inventory.json"
+            self.run_script(
+                "kotlin_ast_analyzer.py",
+                "--source", entry,
+                "--collector-analysis", collector_path,
+                "--output", ast_path,
+                "--component-inventory-output", inventory_path,
+            )
+            inventory = json.loads(inventory_path.read_text())
+            names = {item["name"] for item in inventory["components"]}
+            self.assertIn("Badge", names)
+            self.assertNotIn("ActionSheet", names)
+
+    def test_receiver_prefixed_ui_nodes_keep_nested_touch_contracts(self):
+        spec = importlib.util.spec_from_file_location(
+            "layout_ast", SCRIPTS / "kotlin_ast_analyzer.py"
+        )
+        ast_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ast_module)
+        with tempfile.TemporaryDirectory() as raw_temp:
+            source = Path(raw_temp) / "Layout.kt"
+            source.write_text(
+                "class Layout : ComposeView<Any, Any>() {\n"
+                "  override fun body(): ViewBuilder = { Row { Column { Text { } } } }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            by_name = {
+                item["name"]: item for item in ast_module.parse_file(source)["component_calls"]
+            }
+            self.assertEqual(by_name["Row"]["component_kind"], "builtin")
+            self.assertEqual(by_name["Column"]["component_kind"], "builtin")
+
+        spec = importlib.util.spec_from_file_location(
+            "receiver_ui_semantics", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source_path = Path("/source/ActionSheet.kt")
+        source = {
+            "path": source_path,
+            "text": (
+                "view.View {\n"
+                "  event {\n"
+                "    if (!item.disabled) {\n"
+                "      click { ctx.event.onActionClick?.invoke(index, item) }\n"
+                "      touchCancel { ctx.isPressed = false }\n"
+                "    }\n"
+                "  }\n"
+                "}\n"
+            ),
+        }
+        tree, _lists, events, _edges, _visual = module.extract_ui_and_lists(
+            [source], [], [{"name": "isPressed"}]
+        )
+        self.assertEqual(tree["roots"][0]["component"], "View")
+        self.assertEqual(
+            {item["event_name"] for item in events},
+            {"click", "touchCancel"},
+        )
+
+    def test_refine_marks_framework_private_state_as_noise(self):
+        spec = importlib.util.spec_from_file_location(
+            "refine_source_analysis", SCRIPTS / "refine_source_analysis.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        allowlist = json.loads(
+            (ROOT / "references" / "kuikly" / "framework-symbol-allowlist.json").read_text()
+        )
+        tier = module.classify_tier(
+            "state",
+            "state.ColorManager.text_80",
+            [{"path": "/repo/kuikly_core/src/commonMain/ColorManager.kt"}],
+            allowlist,
+            ["/repo/kuikly_core/src/commonMain/ActionSheet.kt"],
+        )
+        self.assertEqual(tier, "noise")
+
+
     def test_visual_constraints_keep_one_to_one_source_ids(self):
         spec = importlib.util.spec_from_file_location(
             "draft_mapping", SCRIPTS / "draft_mapping_from_analysis.py"
@@ -1874,6 +2505,667 @@ class DemoPage {
             result = self.run_script_raw("generate_taro_from_ir.py", "--plan", plan)
             self.assertNotEqual(result.returncode, 0)
             self.assertFalse(target.exists())
+
+    def test_validator_evidence_reuses_only_matching_input_hash(self):
+        spec = importlib.util.spec_from_file_location(
+            "validation_cache", SCRIPTS / "internal" / "validation_cache.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-validator-cache-") as temp_value:
+            temp = Path(temp_value)
+            source = temp / "source.txt"
+            output = temp / "output.txt"
+            counter = temp / "counter.txt"
+            evidence = temp / "evidence.json"
+            source.write_text("first", encoding="utf-8")
+            command = [
+                sys.executable,
+                "-c",
+                (
+                    "from pathlib import Path; "
+                    f"s=Path({str(source)!r}); o=Path({str(output)!r}); "
+                    f"c=Path({str(counter)!r}); "
+                    "n=int(c.read_text())+1 if c.exists() else 1; "
+                    "c.write_text(str(n)); o.write_text(s.read_text())"
+                ),
+            ]
+            first = module.run_validator(
+                "fixture", command, inputs=[source], outputs=[output],
+                evidence_path=evidence, cwd=temp,
+            )
+            second = module.run_validator(
+                "fixture", command, inputs=[source], outputs=[output],
+                evidence_path=evidence, cwd=temp,
+            )
+            self.assertFalse(first.reused)
+            self.assertTrue(second.reused)
+            self.assertEqual(counter.read_text(), "1")
+            self.assertTrue(second.evidence["input_hash"])
+            self.assertEqual(
+                set(second.evidence["input_hashes"]), {str(source.resolve())}
+            )
+            source.write_text("second", encoding="utf-8")
+            third = module.run_validator(
+                "fixture", command, inputs=[source], outputs=[output],
+                evidence_path=evidence, cwd=temp,
+            )
+            self.assertFalse(third.reused)
+            self.assertEqual(counter.read_text(), "2")
+            self.assertEqual(output.read_text(), "second")
+
+    def test_validator_directory_hash_ignores_generated_markdown_report(self):
+        spec = importlib.util.spec_from_file_location(
+            "validation_cache_report", SCRIPTS / "internal" / "validation_cache.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-validator-report-") as temp_value:
+            temp = Path(temp_value)
+            target = temp / "target"
+            target.mkdir()
+            (target / "index.jsx").write_text("export default 1", encoding="utf-8")
+            counter = temp / "counter.txt"
+            command = [
+                sys.executable, "-c",
+                (
+                    "from pathlib import Path; "
+                    f"p=Path({str(counter)!r}); "
+                    "p.write_text(str(int(p.read_text())+1) if p.exists() else '1')"
+                ),
+            ]
+            evidence = temp / "evidence.json"
+            first = module.run_validator(
+                "target-source", command, inputs=[target], outputs=[],
+                evidence_path=evidence, cwd=temp,
+            )
+            (target / "conversion-report.md").write_text("generated", encoding="utf-8")
+            second = module.run_validator(
+                "target-source", command, inputs=[target], outputs=[],
+                evidence_path=evidence, cwd=temp,
+            )
+            self.assertFalse(first.reused)
+            self.assertTrue(second.reused)
+            self.assertEqual(counter.read_text(), "1")
+
+    def test_validator_never_reuses_failed_evidence(self):
+        spec = importlib.util.spec_from_file_location(
+            "validation_cache_failure", SCRIPTS / "internal" / "validation_cache.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-validator-failure-") as temp_value:
+            temp = Path(temp_value)
+            counter = temp / "counter.txt"
+            command = [
+                sys.executable, "-c",
+                (
+                    "from pathlib import Path; import sys; "
+                    f"p=Path({str(counter)!r}); "
+                    "p.write_text(str(int(p.read_text())+1) if p.exists() else '1'); "
+                    "sys.exit(1)"
+                ),
+            ]
+            evidence = temp / "evidence.json"
+            first = module.run_validator(
+                "failure", command, inputs=[], outputs=[], evidence_path=evidence, cwd=temp,
+            )
+            second = module.run_validator(
+                "failure", command, inputs=[], outputs=[], evidence_path=evidence, cwd=temp,
+            )
+            self.assertFalse(first.reused)
+            self.assertFalse(second.reused)
+            self.assertEqual(counter.read_text(), "2")
+
+    def test_pipeline_records_grouped_input_hashes_and_stage_timings(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-pipeline-timing-") as temp_value:
+            temp = Path(temp_value)
+            analysis = temp / "analysis.json"
+            target = temp / "target.jsx"
+            artifact = temp / "artifact.wxml"
+            output = temp / "passed.txt"
+            analysis.write_text("{}", encoding="utf-8")
+            target.write_text("export default 1", encoding="utf-8")
+            artifact.write_text("<view />", encoding="utf-8")
+            command = [
+                sys.executable, "-c",
+                f"from pathlib import Path; Path({str(output)!r}).write_text('ok')",
+            ]
+            config = {
+                "scope": "partial",
+                "partial_reason": "input-group timing regression",
+                "work_dir": str(temp),
+                "stages": [{
+                    "id": "gate-c",
+                    "command": command,
+                    "input_groups": {
+                        "analysis": [str(analysis)],
+                        "target": [str(target)],
+                        "artifacts": [str(artifact)],
+                    },
+                    "outputs": [str(output)],
+                }],
+            }
+            config_path = temp / "pipeline.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            result = self.run_script_raw(
+                "run_conversion_pipeline.py", "--config", config_path
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            state = json.loads((temp / "pipeline-state.json").read_text())
+            stage = state["stages"]["gate-c"]
+            self.assertEqual(
+                set(stage["input_hashes"]), {"analysis", "target", "artifacts"}
+            )
+            self.assertGreaterEqual(stage["elapsed_seconds"], 0)
+            self.assertIn("last_invocation_seconds", state["timings"])
+            previous = dict(stage["input_hashes"])
+            target.write_text("export default 2", encoding="utf-8")
+            rerun = self.run_script_raw(
+                "run_conversion_pipeline.py", "--config", config_path
+            )
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            current = json.loads((temp / "pipeline-state.json").read_text())[
+                "stages"
+            ]["gate-c"]
+            self.assertEqual(current["invalidated_groups"], ["target"])
+            current = current["input_hashes"]
+            self.assertEqual(previous["analysis"], current["analysis"])
+            self.assertEqual(previous["artifacts"], current["artifacts"])
+            self.assertNotEqual(previous["target"], current["target"])
+            artifact.write_text("<view>changed</view>", encoding="utf-8")
+            artifact_rerun = self.run_script_raw(
+                "run_conversion_pipeline.py", "--config", config_path
+            )
+            self.assertEqual(artifact_rerun.returncode, 0, artifact_rerun.stderr)
+            artifact_stage = json.loads((temp / "pipeline-state.json").read_text())[
+                "stages"
+            ]["gate-c"]
+            self.assertEqual(artifact_stage["invalidated_groups"], ["artifacts"])
+            analysis.write_text('{"changed": true}', encoding="utf-8")
+            analysis_rerun = self.run_script_raw(
+                "run_conversion_pipeline.py", "--config", config_path
+            )
+            self.assertEqual(analysis_rerun.returncode, 0, analysis_rerun.stderr)
+            analysis_stage = json.loads((temp / "pipeline-state.json").read_text())[
+                "stages"
+            ]["gate-c"]
+            self.assertEqual(analysis_stage["invalidated_groups"], ["analysis"])
+
+    def test_pipeline_reuses_downstream_when_reexecuted_upstream_output_is_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-pipeline-stable-output-") as temp_value:
+            temp = Path(temp_value)
+            source = temp / "source.txt"
+            prepared = temp / "prepared.txt"
+            delivered = temp / "delivered.txt"
+            prepare_count = temp / "prepare-count.txt"
+            delivery_count = temp / "delivery-count.txt"
+            source.write_text("same semantic value", encoding="utf-8")
+            prepare = [
+                sys.executable, "-c",
+                (
+                    "from pathlib import Path; "
+                    f"s=Path({str(source)!r}); o=Path({str(prepared)!r}); "
+                    f"c=Path({str(prepare_count)!r}); "
+                    "c.write_text(str(int(c.read_text())+1) if c.exists() else '1'); "
+                    "o.write_text(s.read_text())"
+                ),
+            ]
+            deliver = [
+                sys.executable, "-c",
+                (
+                    "from pathlib import Path; "
+                    f"c=Path({str(delivery_count)!r}); o=Path({str(delivered)!r}); "
+                    "c.write_text(str(int(c.read_text())+1) if c.exists() else '1'); "
+                    "o.write_text('ok')"
+                ),
+            ]
+            config = {
+                "scope": "partial",
+                "partial_reason": "stable upstream output reuse regression",
+                "work_dir": str(temp),
+                "stages": [
+                    {
+                        "id": "prepare", "command": prepare,
+                        "input_groups": {"analysis": [str(source)]},
+                        "outputs": [str(prepared)],
+                    },
+                    {
+                        "id": "gate-c", "command": deliver,
+                        "input_groups": {"analysis": [str(prepared)]},
+                        "outputs": [str(delivered)],
+                    },
+                ],
+            }
+            config_path = temp / "pipeline.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            first = self.run_script_raw("run_conversion_pipeline.py", "--config", config_path)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            source.touch()
+            second = self.run_script_raw(
+                "run_conversion_pipeline.py", "--config", config_path, "--force"
+            )
+            self.assertEqual(second.returncode, 0, second.stderr)
+            # --force intentionally reruns every stage.
+            self.assertEqual(delivery_count.read_text(), "2")
+            config["stages"][0]["command"] = prepare + ["ignored-version-marker"]
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            third = self.run_script_raw("run_conversion_pipeline.py", "--config", config_path)
+            self.assertEqual(third.returncode, 0, third.stderr)
+            self.assertEqual(prepare_count.read_text(), "3")
+            self.assertEqual(delivery_count.read_text(), "2")
+            state = json.loads((temp / "pipeline-state.json").read_text())
+            self.assertEqual(state["stages"]["gate-c"]["resume"], "reused")
+
+
+    def test_component_call_sites_are_ranked_and_limited_to_two(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-call-site-ranking-") as temp_value:
+            temp = Path(temp_value)
+            component_dir = temp / "component"
+            callers_dir = temp / "callers"
+            demo_dir = temp / "demos"
+            component_dir.mkdir()
+            callers_dir.mkdir()
+            demo_dir.mkdir()
+            source = component_dir / "EntryView.kt"
+            source.write_text(
+                "package component\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>()\n"
+                "class EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            (demo_dir / "EntryDemoPage.kt").write_text(
+                "package demos\nimport component.EntryView\n"
+                "fun demo() { EntryView { attr { }; event { onClick } } }\n",
+                encoding="utf-8",
+            )
+            (callers_dir / "EventCaller.kt").write_text(
+                "package callers\nimport component.EntryView\n"
+                "fun eventCaller() { EntryView { event { onConfirm } } }\n",
+                encoding="utf-8",
+            )
+            (callers_dir / "AttrCaller.kt").write_text(
+                "package callers\nimport component.EntryView\n"
+                "fun attrCaller() { EntryView { attr { } } }\n",
+                encoding="utf-8",
+            )
+            (callers_dir / "PlainCaller.kt").write_text(
+                "package callers\nimport component.EntryView\nfun plain() = EntryView()\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(len(analysis["call_site_candidates"]), 4)
+            self.assertEqual(len(analysis["call_sites"]), 2)
+            self.assertEqual(
+                analysis["coverage"]["representative_call_site_limit"], 2
+            )
+            self.assertEqual(
+                sum(1 for item in analysis["call_site_candidates"] if item["selected"]),
+                2,
+            )
+            self.assertIn(
+                "EntryDemoPage.kt",
+                {Path(item["path"]).name for item in analysis["call_sites"]},
+            )
+
+    def test_collector_hard_gates_context_size_and_candidate_ratio(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-collector-hard-gates-") as temp_value:
+            temp = Path(temp_value)
+            page = temp / "DensePage.kt"
+            page.write_text(
+                'package dense\nimport com.tencent.kuikly.core.annotations.Page\n'
+                '@Page("Dense")\nclass DensePage : BasePager()\n',
+                encoding="utf-8",
+            )
+            for index in range(13):
+                (temp / f"Unrelated{index}.kt").write_text(
+                    f"package dense\nclass Unrelated{index}\n", encoding="utf-8"
+                )
+            ratio_output = temp / "ratio-analysis.json"
+            ratio_context = temp / "ratio-context.md"
+            ratio_result = self.run_script_raw(
+                "analyze_kuikly_page.py", page,
+                "--project-root", temp,
+                "--output", ratio_output,
+                "--context-output", ratio_context,
+                "--no-auto-escalate",
+            )
+            self.assertEqual(ratio_result.returncode, 0, ratio_result.stderr)
+            ratio_analysis = json.loads(ratio_output.read_text(encoding="utf-8"))
+            ratio_kinds = {
+                item["kind"] for item in ratio_analysis["coverage"]["collection_blockers"]
+            }
+            self.assertIn("candidate-reachable-ratio-exceeded", ratio_kinds)
+            self.assertFalse(
+                ratio_analysis["coverage"]["complete_enough_to_claim_full_context"]
+            )
+
+            large_root = temp / "large"
+            large_root.mkdir()
+            large_component = large_root / "LargeView.kt"
+            large_component.write_text(
+                "package large\nimport com.tencent.kuikly.core.base.ComposeView\n"
+                "class LargeView : ComposeView<LargeAttr, LargeEvent>()\n"
+                "class LargeAttr\nclass LargeEvent\n/*"
+                + ("x" * (2 * 1024 * 1024 + 1024))
+                + "*/\n",
+                encoding="utf-8",
+            )
+            (large_root / "LargeCaller.kt").write_text(
+                "package large\nfun useLarge() = LargeView()\n", encoding="utf-8"
+            )
+            size_output = temp / "size-analysis.json"
+            size_context = temp / "size-context.md"
+            size_result = self.run_script_raw(
+                "analyze_kuikly_page.py", large_component,
+                "--project-root", large_root,
+                "--output", size_output,
+                "--context-output", size_context,
+            )
+            self.assertEqual(size_result.returncode, 0, size_result.stderr)
+            size_analysis = json.loads(size_output.read_text(encoding="utf-8"))
+            size_kinds = {
+                item["kind"] for item in size_analysis["coverage"]["collection_blockers"]
+            }
+            self.assertIn("source-context-too-large", size_kinds)
+            self.assertGreater(
+                size_analysis["coverage"]["source_context_bytes"], 2 * 1024 * 1024
+            )
+
+    def test_kotlin_source_index_cache_hits_and_invalidates(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-index-cache-") as temp_value:
+            temp = Path(temp_value)
+            source = temp / "EntryView.kt"
+            caller = temp / "Caller.kt"
+            source.write_text(
+                "package cache\nimport com.tencent.kuikly.core.base.ComposeView\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>()\n"
+                "class EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            caller.write_text("package cache\nfun useEntry() = EntryView()\n", encoding="utf-8")
+            cache = temp / "symbol-index.json.gz"
+            statuses = []
+            for index in range(2):
+                output = temp / f"analysis-{index}.json"
+                result = self.run_script_raw(
+                    "analyze_kuikly_page.py", source,
+                    "--project-root", temp,
+                    "--index-cache", cache,
+                    "--output", output,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                statuses.append(
+                    json.loads(output.read_text(encoding="utf-8"))["coverage"]
+                    ["source_index_cache"]["status"]
+                )
+            self.assertEqual(statuses, ["miss", "hit"])
+            caller.write_text(
+                "package cache\nfun useEntry() = EntryView()\n// invalidates cache\n",
+                encoding="utf-8",
+            )
+            invalidated_output = temp / "analysis-invalidated.json"
+            invalidated = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--index-cache", cache,
+                "--output", invalidated_output,
+            )
+            self.assertEqual(invalidated.returncode, 0, invalidated.stderr)
+            self.assertEqual(
+                json.loads(invalidated_output.read_text(encoding="utf-8"))["coverage"]
+                ["source_index_cache"]["status"],
+                "miss",
+            )
+
+    def test_pre_delivery_rejects_non_px_token_in_source_and_style(self):
+        spec = importlib.util.spec_from_file_location(
+            "validate_pre_delivery", SCRIPTS / "validate_pre_delivery.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-px-only-") as temp_value:
+            root = Path(temp_value)
+            target = root / "target"
+            target.mkdir()
+            (target / "index.jsx").write_text(
+                "// legacy rpx note\nexport default null\n", encoding="utf-8"
+            )
+            (target / "index.scss").write_text(
+                ".box { width: 20rpx; min-height: 100vh; margin: 1rem; }\n",
+                encoding="utf-8",
+            )
+            errors = []
+            module.validate_px_only(root, [target], errors)
+            self.assertEqual(len(errors), 4)
+            self.assertTrue(any("100vh" in item for item in errors))
+            self.assertTrue(any("1rem" in item for item in errors))
+            (target / "index.jsx").write_text(
+                "// Kuikly geometry uses px\nexport default null\n", encoding="utf-8"
+            )
+            (target / "index.scss").write_text(
+                ".box { width: 20px; min-height: 100%; margin: 16px; transition: left 300ms; }\n",
+                encoding="utf-8",
+            )
+            errors = []
+            module.validate_px_only(root, [target], errors)
+            self.assertEqual(errors, [])
+
+    def test_presentation_component_uses_single_agent_fast_path(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-component-fast-") as temp_value:
+            temp = Path(temp_value)
+            entry = "/source/ActionSheet.kt"
+            events = []
+            features = []
+            for index in range(9):
+                source_id = f"event.ActionSheet.{index}.touch"
+                events.append({
+                    "id": source_id,
+                    "source_node": f"ui.ActionSheet.{index // 3}",
+                })
+                features.append({
+                    "source_id": source_id,
+                    "delivery_tier": "required",
+                    "category": "event",
+                    "evidence": [{"path": entry}],
+                })
+            features.extend({
+                "source_id": f"state.ActionSheet.value_{index}",
+                "delivery_tier": "required",
+                "category": "state",
+                "evidence": [{"path": entry}],
+            } for index in range(15))
+            features.extend({
+                "source_id": f"visual.ActionSheet.rule_{index}",
+                "delivery_tier": "required",
+                "category": "visual",
+                "evidence": [{"path": entry}],
+            } for index in range(56))
+            (temp / "source-analysis.refined.json").write_text(json.dumps({
+                "identity": {"kind": "component", "source_path": entry},
+                "source_coverage": {
+                    "truncated": False,
+                    "complete_enough_to_claim_full_context": True,
+                },
+                "events": events,
+                "delivery": {"features": features},
+            }), encoding="utf-8")
+            (temp / "analysis.json").write_text(json.dumps({
+                "source_kind": "component",
+                "coverage": {
+                    "feature_file_count": 2,
+                    "truncated": False,
+                    "entry_reachable_source_files": [
+                        {"path": f"/source/File{index}.kt"} for index in range(13)
+                    ],
+                },
+            }), encoding="utf-8")
+            components = []
+            for index in range(35):
+                components.append({
+                    "source_id": f"component.ActionSheet.node_{index}",
+                    "name": "Badge" if index == 0 else "Link" if index == 1 else "View",
+                    "owner": "ActionSheetView",
+                    "boundary_policy": "preserve" if index < 2 else "inline-allowed",
+                    "call_site": {"path": entry, "line": index + 1},
+                })
+            (temp / "component-inventory.json").write_text(
+                json.dumps({"components": components, "blockers": []}), encoding="utf-8"
+            )
+            result = self.run_script_raw(
+                "conversion_supervisor.py", "plan",
+                "--work-dir", temp, "--target", temp / "target",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            graph = json.loads((temp / "task-graph.json").read_text())
+            self.assertEqual(graph["complexity"], "L1-component-fast-path")
+            self.assertFalse(graph["should_split"])
+            self.assertEqual(graph["tasks"], [])
+            self.assertEqual(graph["metrics"]["interaction_families"], 3)
+            self.assertLess(graph["score"], 15)
+            self.assertGreater(graph["metrics"]["raw_atom_score"], graph["score"])
+            self.assertFalse(graph["lightweight_ui"]["required"])
+
+    def test_component_external_effect_exits_fast_path(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-component-effect-") as temp_value:
+            temp = Path(temp_value)
+            entry = "/source/Uploader.kt"
+            request = {
+                "source_id": "request.Uploader.upload",
+                "delivery_tier": "required",
+                "category": "request",
+                "evidence": [{"path": entry}],
+            }
+            (temp / "source-analysis.refined.json").write_text(json.dumps({
+                "identity": {"kind": "component", "source_path": entry},
+                "source_coverage": {
+                    "truncated": False,
+                    "complete_enough_to_claim_full_context": True,
+                },
+                "requests": [request],
+                "delivery": {"features": [request]},
+            }), encoding="utf-8")
+            (temp / "analysis.json").write_text(json.dumps({
+                "source_kind": "component",
+                "coverage": {"feature_file_count": 1, "truncated": False},
+            }), encoding="utf-8")
+            (temp / "component-inventory.json").write_text(
+                json.dumps({"components": [], "blockers": []}), encoding="utf-8"
+            )
+            self.run_script(
+                "conversion_supervisor.py", "plan",
+                "--work-dir", temp, "--target", temp / "target",
+            )
+            graph = json.loads((temp / "task-graph.json").read_text())
+            self.assertFalse(graph["metrics"]["component_fast_path"]["eligible"])
+            self.assertIn(
+                "requests",
+                graph["metrics"]["component_fast_path"]["direct_effect_collections"],
+            )
+
+    def test_component_source_preserves_explicit_demo_page_target_kind(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-target-kind-") as temp_value:
+            temp = Path(temp_value)
+            miniapp = temp / "miniapp"
+            package = miniapp / "src" / "package-a"
+            package.mkdir(parents=True)
+            (miniapp / "src" / "app.jsx").write_text(
+                "const subPackages = [{ root: 'package-a', pages: [] }]\n",
+                encoding="utf-8",
+            )
+            source = temp / "ActionSheet.kt"
+            source.write_text(
+                "class ActionSheet : ComposeView<ActionSheetAttr, ActionSheetEvent>()\n",
+                encoding="utf-8",
+            )
+            target = package / "pages" / "component-demo" / "action-sheet"
+            work = temp / "work"
+            self.run_script(
+                "create_pipeline_config.py", source,
+                "--miniapp-root", miniapp,
+                "--kuikly-root", temp,
+                "--package-root", "package-a",
+                "--slug", "component-demo/action-sheet",
+                "--target", target,
+                "--work-dir", work,
+            )
+            meta = json.loads((work / "pipeline-meta.json").read_text())
+            config = json.loads((work / "pipeline-config.json").read_text())
+            build = next(item for item in config["stages"] if item["id"] == "build")
+            self.assertEqual(meta["source_kind"], "component")
+            self.assertEqual(meta["target_kind"], "page")
+            self.assertEqual(config["target_lock"]["route"], "package-a/pages/component-demo/action-sheet/index")
+            self.assertEqual(build["command"][build["command"].index("--kind") + 1], "page")
+
+            default_work = temp / "component-work"
+            self.run_script(
+                "create_pipeline_config.py", source,
+                "--miniapp-root", miniapp,
+                "--kuikly-root", temp,
+                "--package-root", "package-a",
+                "--slug", "action-sheet",
+                "--work-dir", default_work,
+            )
+            default_meta = json.loads((default_work / "pipeline-meta.json").read_text())
+            self.assertEqual(default_meta["target_kind"], "component")
+            self.assertTrue(default_meta["target"].endswith("package-a/components/action-sheet"))
+
+    def test_mapping_hash_ignores_finalize_audit_only(self):
+        spec = importlib.util.spec_from_file_location(
+            "run_conversion_pipeline_hash", SCRIPTS / "run_conversion_pipeline.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-mapping-hash-") as temp_value:
+            temp = Path(temp_value)
+            mapping = temp / "mapping-inventory.resolved.json"
+            document = {"mapping_inventory": [{"source_id": "state.value", "status": "implemented"}]}
+            mapping.write_text(json.dumps(document), encoding="utf-8")
+            original = module.content_hash([str(mapping)], temp)
+            document["audit"] = {"generated_at": "2099-01-01T00:00:00Z"}
+            mapping.write_text(json.dumps(document), encoding="utf-8")
+            self.assertEqual(original, module.content_hash([str(mapping)], temp))
+            document["mapping_inventory"][0]["status"] = "missing"
+            mapping.write_text(json.dumps(document), encoding="utf-8")
+            self.assertNotEqual(original, module.content_hash([str(mapping)], temp))
+
+    def test_waiting_codex_does_not_force_finalize(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-wait-no-finalize-") as temp_value:
+            temp = Path(temp_value)
+            implementation = temp / "index.jsx"
+            finalize_marker = temp / "finalized.txt"
+            config = {
+                "scope": "partial",
+                "partial_reason": "test waiting-codex pause",
+                "work_dir": str(temp),
+                "stages": [
+                    {"id": "implementation", "manual": True, "outputs": [str(implementation)]},
+                    {
+                        "id": "finalize",
+                        "command": [
+                            sys.executable, "-c",
+                            f"from pathlib import Path; Path({str(finalize_marker)!r}).write_text('bad')",
+                        ],
+                        "outputs": [str(finalize_marker)],
+                    },
+                ],
+            }
+            config_path = temp / "pipeline.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            result = self.run_script_raw("run_conversion_pipeline.py", "--config", config_path)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(finalize_marker.exists())
 
 
 if __name__ == "__main__":

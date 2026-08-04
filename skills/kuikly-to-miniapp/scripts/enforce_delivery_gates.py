@@ -4,15 +4,18 @@
 import argparse
 import hashlib
 import json
-import subprocess
 import sys
 from pathlib import Path
 
+from internal.validation_cache import run_validator
+
 
 PASS = {"pass", "passed", "verified", "equivalent", True}
+BUILD_HASH_IGNORED_NAMES = {"conversion-report.md"}
 
 
-def content_hash(values: list[str], cwd: Path) -> str:
+def build_content_hash(values: list[str], cwd: Path) -> str:
+    """Match run_conversion_pipeline build-evidence hashing, including legacy evidence."""
     files = []
     for value in values:
         path = Path(value)
@@ -20,13 +23,16 @@ def content_hash(values: list[str], cwd: Path) -> str:
         if path.is_file():
             files.append(path)
         elif path.is_dir():
-            files.extend(item for item in path.rglob("*") if item.is_file())
+            files.extend(
+                item
+                for item in path.rglob("*")
+                if item.is_file() and item.name not in BUILD_HASH_IGNORED_NAMES
+            )
     digest = hashlib.sha256()
     for path in sorted(set(files)):
         digest.update(str(path).encode())
         digest.update(path.read_bytes())
     return digest.hexdigest()
-
 
 def main():
     parser = argparse.ArgumentParser()
@@ -43,6 +49,10 @@ def main():
     parser.add_argument("--compiled-target", required=True)
     parser.add_argument("--report-out", required=True)
     parser.add_argument(
+        "--validation-evidence-dir",
+        help="Hash-bound validator evidence directory; defaults beside --report-out",
+    )
+    parser.add_argument(
         "--runtime-unavailable",
         action="store_true",
         help="allow explicit static-only delivery; never marks runtime as verified",
@@ -52,26 +62,48 @@ def main():
     failures = []
     report_parent = Path(args.report_out).resolve().parent
     report_parent.mkdir(parents=True, exist_ok=True)
+    evidence_dir = (
+        Path(args.validation_evidence_dir).resolve()
+        if args.validation_evidence_dir
+        else report_parent / "validation-evidence"
+    )
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    validator_evidence = {}
 
     try:
         build_evidence = json.loads(Path(args.build_evidence).read_text(encoding="utf-8"))
         build_cwd = Path(build_evidence["cwd"]).resolve()
         build_command = build_evidence.get("command") or []
-        if (
-            len(build_command) < 3
-            or Path(build_command[0]).name not in {"npm", "npm.cmd"}
-            or build_command[1:3] != ["run", "build:weapp"]
-        ):
-            failures.append("build evidence command is not `npm run build:weapp`")
+        legacy_full_build = (
+            len(build_command) >= 3
+            and Path(build_command[0]).name in {"npm", "npm.cmd"}
+            and build_command[1:3] == ["run", "build:weapp"]
+        )
+        target_build = any(
+            Path(str(item)).name == "targeted_taro_build.py" for item in build_command
+        )
+        if not (target_build or legacy_full_build):
+            failures.append(
+                "build evidence command is neither target-only build nor legacy full build"
+            )
+        if target_build:
+            if "--target" not in build_command or "--output-root" not in build_command:
+                failures.append("target-only build evidence lacks --target/--output-root")
+            else:
+                recorded_target = Path(
+                    build_command[build_command.index("--target") + 1]
+                ).resolve()
+                if recorded_target != Path(args.target).resolve():
+                    failures.append("target-only build evidence points to another target")
         if not build_evidence.get("source_paths"):
             failures.append("build evidence source_paths is empty")
         if not build_evidence.get("artifact_paths"):
             failures.append("build evidence artifact_paths is empty")
         if not build_evidence.get("passed") or build_evidence.get("exit_code") != 0:
-            failures.append("recorded full weapp build did not pass")
-        if content_hash(build_evidence.get("source_paths") or [], build_cwd) != build_evidence.get("source_hash"):
+            failures.append("recorded target build did not pass")
+        if build_content_hash(build_evidence.get("source_paths") or [], build_cwd) != build_evidence.get("source_hash"):
             failures.append("build evidence is stale: target source changed after build")
-        if content_hash(build_evidence.get("artifact_paths") or [], build_cwd) != build_evidence.get("artifact_hash"):
+        if build_content_hash(build_evidence.get("artifact_paths") or [], build_cwd) != build_evidence.get("artifact_hash"):
             failures.append("build evidence is stale: compiled artifacts changed after build")
     except (OSError, KeyError, json.JSONDecodeError) as exc:
         build_evidence = {}
@@ -86,7 +118,20 @@ def main():
         str(Path(args.target).resolve()),
         "--no-eslint-fix",
     ]
-    pre_delivery_result = subprocess.run(pre_delivery_cmd, capture_output=True, text=True)
+    pre_delivery_result = run_validator(
+        "pre-delivery-source",
+        pre_delivery_cmd,
+        inputs=[
+            Path(args.target).resolve(),
+            Path(args.miniapp_root).resolve() / "package.json",
+            Path(args.miniapp_root).resolve() / ".eslintrc",
+            Path(args.miniapp_root).resolve() / ".eslintrc.js",
+            Path(args.miniapp_root).resolve() / "src" / "app.jsx",
+        ],
+        outputs=[],
+        evidence_path=evidence_dir / "pre-delivery-source.json",
+    )
+    validator_evidence["pre_delivery_source"] = pre_delivery_result.evidence
     if pre_delivery_result.returncode:
         failures.append("independent pre-delivery source validation failed")
 
@@ -104,11 +149,18 @@ def main():
         "--report-out",
         str(adversarial_output),
     ]
-    adversarial_result = subprocess.run(adversarial_cmd, capture_output=True, text=True)
+    adversarial_result = run_validator(
+        "adversarial-gap",
+        adversarial_cmd,
+        inputs=[args.source_analysis, args.mapping],
+        outputs=[adversarial_output],
+        evidence_path=evidence_dir / "adversarial-gap.json",
+    )
+    validator_evidence["adversarial_gap"] = adversarial_result.evidence
     if adversarial_result.returncode:
         failures.append("independent required/supporting adversarial gap check failed")
 
-    fresh_component_output = report_parent / "component-coverage.gate-c.json"
+    fresh_component_output = Path(args.component_coverage).resolve()
     component_cmd = [
         sys.executable,
         str(script_dir / "compare_component_coverage.py"),
@@ -124,12 +176,15 @@ def main():
         str(fresh_component_output),
         "--strict",
     ]
-    component_result = subprocess.run(component_cmd, capture_output=True, text=True)
-    coverage_path = (
-        fresh_component_output
-        if fresh_component_output.exists()
-        else Path(args.component_coverage)
+    component_result = run_validator(
+        "component-coverage",
+        component_cmd,
+        inputs=[args.component_inventory, args.mapping, args.target, args.compiled_target],
+        outputs=[fresh_component_output],
+        evidence_path=evidence_dir / "component-coverage.json",
     )
+    validator_evidence["component_coverage"] = component_result.evidence
+    coverage_path = fresh_component_output
     try:
         coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -146,16 +201,22 @@ def main():
     if not compiled_wxml_files:
         failures.append("compiled target contains no WXML to validate")
     for wxml in compiled_wxml_files:
-        wxml_result = subprocess.run(
-            [
-                sys.executable,
-                str(script_dir / "validate_taro2_wxml_bindings.py"),
-                str(wxml),
-            ],
-            capture_output=True,
-            text=True,
+        wxml_command = [
+            sys.executable,
+            str(script_dir / "validate_taro2_wxml_bindings.py"),
+            str(wxml),
+        ]
+        wxml_result = run_validator(
+            "compiled-wxml-bindings",
+            wxml_command,
+            inputs=[wxml],
+            outputs=[],
+            evidence_path=evidence_dir / "wxml" / (
+                hashlib.sha256(str(wxml).encode("utf-8")).hexdigest()[:16] + ".json"
+            ),
         )
         wxml_results.append(wxml_result)
+        validator_evidence.setdefault("compiled_wxml", []).append(wxml_result.evidence)
         if wxml_result.returncode:
             failures.append(f"compiled WXML validation failed: {wxml}")
     ui_matrix = json.loads(Path(args.ui_matrix).read_text(encoding="utf-8"))
@@ -177,7 +238,19 @@ def main():
         str(static_ui_output),
         "--strict",
     ]
-    static_ui_result = subprocess.run(static_ui_cmd, capture_output=True, text=True)
+    static_ui_result = run_validator(
+        "ui-source-target",
+        static_ui_cmd,
+        inputs=[
+            args.source_analysis,
+            args.ui_matrix,
+            args.target,
+            Path(args.miniapp_root).resolve() / "config" / "index.js",
+        ],
+        outputs=[static_ui_output],
+        evidence_path=evidence_dir / "ui-source-target.json",
+    )
+    validator_evidence["ui_source_target"] = static_ui_result.evidence
     if static_ui_result.returncode:
         failures.append("source-target UI node/pixel matrix is incomplete or mismatched")
     mapping = json.loads(Path(args.mapping).read_text(encoding="utf-8"))
@@ -204,7 +277,14 @@ def main():
         "--contracts", str(Path(args.interaction_contracts).resolve()),
         "--stage", "map" if args.runtime_unavailable else "deliver",
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    result = run_validator(
+        "interaction-contracts",
+        cmd,
+        inputs=[args.source_analysis, args.interaction_contracts],
+        outputs=[],
+        evidence_path=evidence_dir / "interaction-contracts.json",
+    )
+    validator_evidence["interaction_contracts"] = result.evidence
     if result.returncode:
         failures.append(
             "required interaction contracts are incomplete"
@@ -231,7 +311,15 @@ def main():
             "--output",
             str(report_parent / "interaction-runtime-validation.json"),
         ]
-        runtime_result = subprocess.run(runtime_cmd, capture_output=True, text=True)
+        runtime_output = report_parent / "interaction-runtime-validation.json"
+        runtime_result = run_validator(
+            "interaction-runtime",
+            runtime_cmd,
+            inputs=[args.interaction_contracts, args.runtime_results],
+            outputs=[runtime_output],
+            evidence_path=evidence_dir / "interaction-runtime.json",
+        )
+        validator_evidence["interaction_runtime"] = runtime_result.evidence
         if runtime_result.returncode:
             failures.append("runtime scenario evidence failed interaction contracts")
     elif not args.runtime_unavailable:
@@ -245,7 +333,17 @@ def main():
     ]
     if args.runtime_unavailable:
         parity_cmd.append("--allow-pending-runtime")
-    parity_result = subprocess.run(parity_cmd, capture_output=True, text=True)
+    parity_result = run_validator(
+        "parity-three-step",
+        parity_cmd,
+        inputs=[args.mapping, args.interaction_contracts, static_ui_output],
+        outputs=[],
+        evidence_path=evidence_dir / "parity-three-step.json",
+        # parity may normalize its report in place; always re-evaluate it after
+        # the other Gate C evidence has been resolved.
+        allow_reuse=False,
+    )
+    validator_evidence["parity_three_step"] = parity_result.evidence
     if parity_result.returncode:
         failures.append(
             "strict parity evidence failed (UI requires screenshot or passed source-target matrix)"
@@ -257,6 +355,17 @@ def main():
         "runtime_pending": bool(args.runtime_unavailable),
         "passed": not failures,
         "hard_failures": failures,
+        "validator_evidence": validator_evidence,
+        "validator_reuse": {
+            "pre_delivery_source": pre_delivery_result.reused,
+            "adversarial_gap": adversarial_result.reused,
+            "component_coverage": component_result.reused,
+            "compiled_wxml": [item.reused for item in wxml_results],
+            "ui_source_target": static_ui_result.reused,
+            "interaction_contracts": result.reused,
+            "interaction_runtime": runtime_result.reused if runtime_result else False,
+            "parity_three_step": parity_result.reused,
+        },
         "component_coverage": coverage.get("summary"),
         "build_evidence": build_evidence,
         "pre_delivery_validation": (

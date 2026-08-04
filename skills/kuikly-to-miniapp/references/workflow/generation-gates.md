@@ -58,7 +58,7 @@ python3 scripts/enforce_generation_gates.py \
 - `unexpanded_dependencies`、`ambiguous_project_symbols`、`unresolved_project_symbols` 和阻断级资源债务仍为 hard failure
 - `delivery.summary.delivery_ready` 不能覆盖 collector/analyzer 的原始事实
 - 框架符号可按 `references/kuikly/framework-symbol-allowlist.json` disposition 为 noise，但必须保留证据
-- 收集默认 `max-depth=6` / `max-external-depth=3` / `max-files=400` 且 `--auto-escalate`；升到阶梯顶仍脏则必须人工补收，不得进业务生成
+- 页面收集默认 `6/3/400 + --auto-escalate`；组件默认 `3/1/40 + no-auto-escalate`，只有审核后的真实依赖边可显式扩容；升到允许上限仍脏则必须人工补收，不得进业务生成
 
 例外：用户**明确只要 scaffold** 时，可使用 `--scaffold-only`（stage=`scaffold`），只发 soft warning，不得宣称完整转换。
 
@@ -152,14 +152,14 @@ Gate C 前先跑对抗审 + **语义三步校验**（UI → 交互 → 组件，
 ```bash
 python3 scripts/adversarial_gap_check.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --tiers required,supporting \
   --require-evidence \
   --markdown-out <target>/adversarial-gap.md
 
 python3 scripts/validate_ui_static_matrix.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --output <target>/ui-static-matrix.json
 # 代理逐行补齐 target_file/locator/property/value/conversion 后，独立反查源码：
 python3 scripts/validate_ui_source_target_matrix.py \
@@ -170,19 +170,19 @@ python3 scripts/validate_ui_source_target_matrix.py \
   --strict
 
 python3 scripts/parity_three_step_check.py \
-  --report <target>/conversion-report.json \
+  --report /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --interaction-contracts <target>/interaction-contracts.json \
   --init
 # 代理填完 parity_validation 的 status/evidence/gaps 后：
 python3 scripts/parity_three_step_check.py \
-  --report <target>/conversion-report.json \
+  --report /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --interaction-contracts <target>/interaction-contracts.json \
   --ui-static-validation <target>/ui-source-target-validation.json \
   --strict
 
 python3 scripts/compare_component_coverage.py \
   --inventory /tmp/kuikly-to-miniapp/<slug>/component-inventory.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --target <target> \
   --compiled-target <compiled-dir> \
   --output <target>/component-coverage.json \
@@ -193,7 +193,7 @@ python3 scripts/enforce_delivery_gates.py \
   --build-evidence <target>/build-evidence.json \
   --runtime-results <target>/runtime-results.json \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --component-inventory /tmp/kuikly-to-miniapp/<slug>/component-inventory.json \
   --component-coverage <target>/component-coverage.json \
   --ui-matrix <target>/ui-static-matrix.json \
@@ -206,11 +206,12 @@ python3 scripts/enforce_delivery_gates.py \
 
 python3 scripts/finalize_conversion_report.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
-  --mapping <target>/conversion-report.json \
+  --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --source <kuikly-source.kt> \
   --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
   --target <target-dir> \
   --compiled-target <compiled-dir> \
+  --output-md <target-dir>/conversion-report.md \
   --strict
 ```
 
@@ -223,11 +224,22 @@ python3 scripts/finalize_conversion_report.py \
 - **逐节点源码矩阵永远必选**：每个源 UI 节点、条件、内容输入和视觉属性必须能在真实 JSX/SCSS 中定位；固定数值必须按 `designWidth/referenceViewport` 校验，不能只写 evidence 文案
 - DevTools/真机可用时，`parity_validation.ui` 还应包含同数据同视口截图；不可用时允许已通过的 `ui-source-target-validation.json` 作为 UI runtime 的确定性替代，但纯静态文字自评仍不允许
 - 整个运行环境不可用时显式使用 `enforce_delivery_gates.py --runtime-unavailable`：UI 仍须静态通过，interaction 保持 `pending-runtime`，组件静态覆盖须通过；Gate 输出必须标记 `validation_scope=static-only`/`runtime_pending=true`，禁止伪造 runtime pass
-- `enforce_delivery_gates.py` 必须自行调用无修改的 `validate_pre_delivery.py`、`adversarial_gap_check.py --require-evidence`、`compare_component_coverage.py --strict`、UI 静态验证和 `parity_three_step_check.py --strict`，不得只信任报告中手写的 `status=pass`
+- `enforce_delivery_gates.py` 必须独立核对 `validate_pre_delivery.py`、`adversarial_gap_check.py --require-evidence`、`compare_component_coverage.py --strict`、UI 静态验证和 `parity_three_step_check.py --strict`。除会原地更新 mapping 的 parity 外，可复用命令实现、全部输入和输出 hash 均未变化的成功 validator evidence；不得只信任报告中手写的 `status=pass`
 - `validate_output.sh` 只代表工程结构与编译产物通过，不能替代逐节点 UI 矩阵、可用时的截图对比或 Gate C
 - **audit 若 `visual.no-inventory`（无 visual/layout/style/asset 项）= 交付硬失败**，不得只把视觉分打成 null 后继续宣称完成
 - **实现后必须跑 `validate_source_target_contracts.py`**（`validate_output.sh` 第 4 参或 `KUIKLY_SOURCE`）：源含 `PageList`/`SliderPage` 则目标必须有 `Swiper`；源 DTO 字段（如 `vos`/`currentPeriod`/`cardList`）必须原样出现在目标，禁止近义词空壳
 - 三步任一步发现缺口：修代码 → 重跑脚本 → 共性回写 `references/mapping/conversion-pitfalls.md` + 增强 validator（自愈闭环）
+
+### Gate C validator evidence 复用
+
+每个可复用 validator 在 `<work-dir>/validation-evidence/` 保存命令实现 hash、逐输入 hash、
+聚合输入 hash、输出 hash、退出码和耗时。Gate C 只有在上次通过、输入/输出/实现均未变化时
+复用；失败证据、缺失/空产物和 parity 原地写 mapping 的检查必须重跑。Gate 输出同时记录
+本次每项是 `executed` 还是 `reused`，因此复用不会降低独立审计可追溯性。
+
+流水线阶段用 `analysis`、`target`、`artifacts` 三类输入组分别计算 hash，并记录
+`invalidated_groups`。某上游命令重跑但 canonical 输出字节未变化时，依赖这些输出的下游成功
+阶段可以继续复用；任一真实输入变化时从最早受影响阶段重跑。
 
 ## 2. 接入点
 
@@ -266,7 +278,7 @@ Kuikly 有什么（收集）
 - `interaction-contract-validation.json`：交互覆盖及完整性门禁结果
 - `generation-gates.json`：门禁结果
 - `adversarial-gap.json` / `adversarial-gap.md`：对抗审缺口
-- `conversion-report.json.audit`：审计结构化结果（须含 asset_inventory / copy_matrix / extra-ui 覆盖）
+- `mapping-inventory.resolved.json.audit`：工作区审计结构化结果（须含 asset_inventory / copy_matrix / extra-ui 覆盖）
 - `conversion-report.md`：中文验收/阻塞报告（强制存在）
 - `runtime-*.json`：拆分后的运行验证结果
 

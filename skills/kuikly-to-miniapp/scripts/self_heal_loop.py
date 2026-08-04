@@ -171,7 +171,7 @@ def main():
     parser.add_argument("--config", required=True, help="JSON checks/fixers configuration")
     parser.add_argument("--work-dir", required=True, help="directory for commands and evidence")
     parser.add_argument("--max-iterations", type=int, default=3)
-    parser.add_argument("--report", help="optional conversion-report.json to append self_heal_log")
+    parser.add_argument("--report", help="optional work-directory mapping JSON to append self_heal_log")
     parser.add_argument("--output", help="self-heal report path")
     parser.add_argument("--knowledge-out", help="JSONL path for unmatched reusable issue candidates")
     parser.add_argument("--repair-ledger", help="persistent cross-run Codex repair ledger")

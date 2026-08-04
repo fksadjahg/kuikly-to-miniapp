@@ -33,7 +33,7 @@ BUILTIN_COMPONENTS = {
     "View", "Text", "Image", "Input", "TextArea", "Button", "Switch",
     "CheckBox", "Slider", "Video", "List", "Scroller", "PageList",
     "SliderPage", "Tabs", "Refresh", "FooterRefresh", "Hover", "RichText",
-    "Span", "ImageSpan", "Spacer", "Canvas",
+    "Span", "ImageSpan", "Spacer", "Canvas", "Row", "Column",
 }
 NON_COMPONENT_BLOCKS = {
     "Attr", "Event", "Ref", "When", "If", "For", "While", "Run", "Apply",
@@ -311,6 +311,17 @@ def source_paths(args) -> list[Path]:
         )
         if not source_items:
             source_items = document.get("source_files") or []
+        if document.get("source_kind") == "component":
+            source_items = [
+                item for item in source_items
+                if item.get("category") != "call-site"
+                and item.get("depth") != "reverse"
+                and not any(
+                    edge.get("relation") == "called-by"
+                    for edge in (item.get("reachability_path") or [])
+                    if isinstance(edge, dict)
+                )
+            ]
         for item in source_items:
             path = Path(item.get("path", "")).resolve()
             # Page/component ownership belongs to the requested feature.

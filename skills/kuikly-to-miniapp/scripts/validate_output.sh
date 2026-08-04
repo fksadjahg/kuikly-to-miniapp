@@ -13,7 +13,7 @@ route_snippet="'pages/$page_slug/index'"
 
 test -f "$page_dir/index.jsx"
 test -f "$page_dir/index.scss"
-test -f "$page_dir/conversion-report.json"
+test -f "$page_dir/conversion-report.md"
 grep -q "$route_snippet" "$app_file"
 
 python3 "$(dirname "$0")/validate_pre_delivery.py" \

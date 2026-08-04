@@ -104,7 +104,6 @@ def load_target_files(target_dir: Path) -> Dict[str, str]:
         if path.suffix not in {".js", ".jsx", ".ts", ".tsx", ".scss", ".css", ".json"}:
             continue
         if path.name in {
-            "conversion-report.json",
             "conversion-report.md",
             "interaction-contracts.json",
             "adversarial-gap.json",
@@ -234,7 +233,7 @@ def maybe_mark_implemented(entry: dict, evidence: List[str]) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Backfill mapping target_evidence from target dir.")
-    parser.add_argument("--mapping", required=True, help="conversion-report.json or mapping inventory")
+    parser.add_argument("--mapping", required=True, help="Work-directory mapping inventory JSON")
     parser.add_argument("--target", required=True, help="Implemented page/component directory")
     parser.add_argument("--output", help="Default: overwrite --mapping")
     parser.add_argument(

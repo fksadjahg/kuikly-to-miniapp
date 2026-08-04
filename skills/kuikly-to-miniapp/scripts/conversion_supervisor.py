@@ -11,6 +11,7 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import subprocess
 import sys
@@ -27,6 +28,16 @@ PARALLEL_TASKS = (
     ("interactions", "补全 required 交互的触发、守卫、动作、分支、可见结果和收口"),
     ("ui-components", "核对 UI 树、视觉约束、资产、文案分支和组件边界"),
 )
+
+COMPONENT_FAST_PATH_EFFECT_CATEGORIES = {
+    "request", "route", "capability", "effect", "cleanup",
+}
+COMPONENT_FAST_PATH_MAX_FEATURE_FILES = 6
+COMPONENT_FAST_PATH_MAX_PUBLIC_CONTRACTS = 32
+COMPONENT_FAST_PATH_MAX_INTERACTION_FAMILIES = 6
+COMPONENT_FAST_PATH_MAX_ENTRY_UI_NODES = 80
+COMPONENT_FAST_PATH_MAX_PRESERVE_DEPENDENCIES = 6
+MAX_PARALLEL_SHARED_INPUT_BYTES = 256 * 1024
 
 
 def load_json(path: Path, default=None):
@@ -57,6 +68,211 @@ def source_features(analysis: dict) -> list[dict]:
             if isinstance(item, dict) and item.get("source_id"):
                 result.append(item)
     return result
+
+
+def source_kind(analysis: dict, collector: dict) -> str:
+    return str(
+        (analysis.get("identity") or {}).get("kind")
+        or collector.get("source_kind")
+        or ""
+    )
+
+
+def feature_evidence_paths(feature: dict) -> set[str]:
+    paths = set()
+    for item in as_list(feature.get("evidence") or feature.get("source_evidence")):
+        if isinstance(item, dict) and item.get("path"):
+            paths.add(str(Path(str(item["path"])).resolve()))
+    return paths
+
+
+def interaction_family_count(analysis: dict, tiers: list[dict]) -> int:
+    """Count one gesture family per UI source node instead of every touch phase."""
+    event_nodes = {
+        str(item.get("id") or item.get("source_id")): str(item.get("source_node") or "")
+        for item in as_list(analysis.get("events"))
+        if isinstance(item, dict)
+    }
+    families = set()
+    for item in tiers:
+        category = str(item.get("category") or item.get("kind") or "")
+        if category not in {"event", "route", "interaction", "request"}:
+            continue
+        source_id = str(item.get("source_id") or "")
+        node = event_nodes.get(source_id)
+        families.add((category, node or source_id))
+    return len(families)
+
+
+def component_fast_path_profile(
+    analysis: dict,
+    collector: dict,
+    inventory: dict,
+    tiers: list[dict],
+    interaction_families: int,
+) -> dict:
+    """Classify presentation-only ComposeViews without weakening Gate A/B/C.
+
+    Raw source IDs are intentionally not used as the size signal: methods may be
+    represented in both `actions` and `public_methods`, touch phases form one
+    interaction family, and visual attributes already belong to the UI tree.
+    """
+    identity = analysis.get("identity") or {}
+    entry_value = str(identity.get("source_path") or "")
+    entry_path = str(Path(entry_value).resolve()) if entry_value else ""
+    coverage = collector.get("coverage") or {}
+    feature_files = int(coverage.get("feature_file_count") or 0)
+    if not feature_files:
+        feature_files = len({
+            str(item.get("path"))
+            for item in as_list(collector.get("entry_reachable_source_files"))
+            if isinstance(item, dict)
+            and item.get("path")
+            and item.get("external_depth") in {0, "0", None}
+            and item.get("category") != "call-site"
+        })
+
+    entry_features = [
+        item for item in tiers
+        if not entry_path or entry_path in feature_evidence_paths(item)
+    ]
+    public_contracts = sum(
+        str(item.get("category") or item.get("kind") or "")
+        in {"param", "state", "event", "handle", "computed"}
+        for item in entry_features
+    )
+    external_effects = sorted({
+        str(item.get("source_id") or "")
+        for item in entry_features
+        if str(item.get("category") or item.get("kind") or "")
+        in COMPONENT_FAST_PATH_EFFECT_CATEGORIES
+    })
+    direct_effect_collections = {
+        name: len(as_list(analysis.get(name)))
+        for name in (
+            "requests", "routes", "modules", "platform_capabilities",
+            "storage", "storage_and_cache", "bus_events", "effects",
+        )
+        if as_list(analysis.get(name))
+    }
+    profile_evidence = (collector.get("page_profile") or {}).get("evidence") or {}
+    if profile_evidence.get("network_calls"):
+        direct_effect_collections["collector.network_calls"] = 1
+    if as_list(profile_evidence.get("navigation_calls")):
+        direct_effect_collections["collector.navigation_calls"] = len(
+            as_list(profile_evidence.get("navigation_calls"))
+        )
+    entry_components = []
+    for item in as_list(inventory.get("components")):
+        call_path = str((item.get("call_site") or {}).get("path") or "")
+        if not entry_path or (call_path and str(Path(call_path).resolve()) == entry_path):
+            entry_components.append(item)
+    preserve_dependencies = {
+        str(item.get("name") or item.get("source_id") or "")
+        for item in entry_components
+        if item.get("boundary_policy") == "preserve"
+    }
+    refined_coverage = analysis.get("source_coverage") or {}
+    blockers = (
+        as_list(collector.get("collection_blockers"))
+        + as_list(coverage.get("collection_blockers"))
+        + as_list(refined_coverage.get("collection_blockers"))
+        + as_list(refined_coverage.get("unresolved_project_symbols"))
+        + as_list(refined_coverage.get("ambiguous_project_symbols"))
+        + as_list(refined_coverage.get("unexpanded_dependencies"))
+        + as_list(refined_coverage.get("unresolved_assets"))
+        + as_list(analysis.get("analysis_blockers"))
+        + as_list(inventory.get("blockers"))
+    )
+    eligible = all((
+        source_kind(analysis, collector) == "component",
+        coverage.get("truncated") is not True,
+        refined_coverage.get("truncated") is not True,
+        refined_coverage.get("complete_enough_to_claim_full_context") is not False,
+        not blockers,
+        not external_effects,
+        not direct_effect_collections,
+        feature_files <= COMPONENT_FAST_PATH_MAX_FEATURE_FILES,
+        public_contracts <= COMPONENT_FAST_PATH_MAX_PUBLIC_CONTRACTS,
+        interaction_families <= COMPONENT_FAST_PATH_MAX_INTERACTION_FAMILIES,
+        len(entry_components) <= COMPONENT_FAST_PATH_MAX_ENTRY_UI_NODES,
+        len(preserve_dependencies) <= COMPONENT_FAST_PATH_MAX_PRESERVE_DEPENDENCIES,
+    ))
+    return {
+        "eligible": eligible,
+        "policy": "single-presentation-component-v1",
+        "feature_files": feature_files,
+        "public_contracts": public_contracts,
+        "interaction_families": interaction_families,
+        "entry_ui_nodes": len(entry_components),
+        "preserve_dependencies": len(preserve_dependencies),
+        "external_effects": external_effects,
+        "direct_effect_collections": direct_effect_collections,
+        "blockers": [str(item) for item in blockers],
+        "limits": {
+            "feature_files": COMPONENT_FAST_PATH_MAX_FEATURE_FILES,
+            "public_contracts": COMPONENT_FAST_PATH_MAX_PUBLIC_CONTRACTS,
+            "interaction_families": COMPONENT_FAST_PATH_MAX_INTERACTION_FAMILIES,
+            "entry_ui_nodes": COMPONENT_FAST_PATH_MAX_ENTRY_UI_NODES,
+            "preserve_dependencies": COMPONENT_FAST_PATH_MAX_PRESERVE_DEPENDENCIES,
+        },
+    }
+
+
+def build_planning_brief(
+    work_dir: Path,
+    analysis: dict,
+    collector: dict,
+    inventory: dict,
+    tiers: list[dict],
+) -> Path:
+    """Write an agent-sized index; canonical JSON stays available for on-demand lookup."""
+    brief_path = work_dir / "planning-brief.json"
+    preserve = [
+        {
+            "source_id": item.get("source_id"),
+            "name": item.get("name"),
+            "owner": item.get("owner"),
+            "call_site": item.get("call_site"),
+        }
+        for item in as_list(inventory.get("components"))
+        if item.get("boundary_policy") == "preserve"
+    ]
+    brief = {
+        "schema_version": 1,
+        "policy": "compact-agent-index; query canonical artifacts only for assigned source_ids",
+        "identity": analysis.get("identity") or {},
+        "source_kind": source_kind(analysis, collector),
+        "coverage_summary": {
+            key: (collector.get("coverage") or {}).get(key)
+            for key in (
+                "feature_file_count", "external_dependency_file_count",
+                "selected_call_site_count", "truncated",
+            )
+        },
+        "features": [
+            {
+                "source_id": item.get("source_id"),
+                "category": item.get("category") or item.get("kind"),
+                "delivery_tier": item.get("delivery_tier") or item.get("tier"),
+                "evidence_paths": sorted(feature_evidence_paths(item)),
+            }
+            for item in tiers
+        ],
+        "preserve_boundaries": preserve,
+        "canonical_artifacts": {
+            "source_analysis": str(work_dir / "source-analysis.refined.json"),
+            "component_inventory": str(work_dir / "component-inventory.json"),
+            "interaction_draft": str(work_dir / "interaction-contracts.draft.json"),
+            "mapping_draft": str(work_dir / "mapping-inventory.draft.json"),
+        },
+    }
+    save_json(brief_path, brief)
+    if brief_path.stat().st_size > MAX_PARALLEL_SHARED_INPUT_BYTES:
+        raise SystemExit(
+            "planning brief exceeds 256 KiB; create task-specific source_id slices before spawning agents"
+        )
+    return brief_path
 
 
 def build_task_graph(work_dir: Path, target: Path | None) -> dict:
@@ -92,21 +308,42 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         if str(item.get("category") or item.get("kind") or "")
         in {"event", "route", "interaction", "request", "lifecycle"}
     ]
+    interaction_families = interaction_family_count(analysis, tiers)
     components = as_list(inventory.get("components"))
     visual = [
         item for item in tiers
         if str(item.get("category") or item.get("kind") or "")
         in {"ui", "visual", "layout", "style", "asset", "copy", "component"}
     ]
-    score = (
+    raw_score = (
         len(tiers)
         + len(source_files) * 2
         + len(interactions) * 3
         + len(components) * 2
         + len(visual)
     )
+    component_fast_path = component_fast_path_profile(
+        analysis, collector, inventory, tiers, interaction_families
+    )
+    component_decision_score = (
+        component_fast_path["feature_files"]
+        + math.ceil(component_fast_path["public_contracts"] / 8)
+        + component_fast_path["interaction_families"]
+        + component_fast_path["preserve_dependencies"]
+        + 10 * (
+            len(component_fast_path["external_effects"])
+            + len(component_fast_path["direct_effect_collections"])
+        )
+    )
+    score = (
+        component_decision_score
+        if source_kind(analysis, collector) == "component"
+        else raw_score
+    )
     if static_demo:
         complexity, workers = "L1-static-demo", 1
+    elif component_fast_path["eligible"]:
+        complexity, workers = "L1-component-fast-path", 1
     elif score >= 80:
         complexity, workers = "L4", 4
     elif score >= 35:
@@ -115,14 +352,22 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         complexity, workers = "L2", 2
     else:
         complexity, workers = "L1", 1
-    should_split = not static_demo and (
+    should_split = (
+        complexity not in {"L1", "L1-static-demo", "L1-component-fast-path"}
+        and not component_fast_path["eligible"]
+        and (
         len(tiers) >= 12
         or len(source_files) >= 8
         or len(interactions) >= 2
         or len(components) + len(visual) >= 2
+        )
     )
     selected = list(PARALLEL_TASKS[:workers]) if should_split else []
-    lightweight_ui_required = outline_required(inventory) and not static_demo
+    lightweight_ui_required = (
+        outline_required(inventory, source_kind=source_kind(analysis, collector))
+        and not static_demo
+        and not component_fast_path["eligible"]
+    )
     if should_split and lightweight_ui_required and not any(
         task_id == "ui-components" for task_id, _ in selected
     ):
@@ -130,6 +375,9 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
     ui_outline_draft = work_dir / "ui-outline.draft.json"
     if lightweight_ui_required and not ui_outline_draft.exists():
         save_json(ui_outline_draft, build_ui_outline_draft(analysis, inventory))
+    planning_brief = build_planning_brief(
+        work_dir, analysis, collector, inventory, tiers
+    )
     tasks = []
     for task_id, description in selected:
         output_dir = work_dir / "parallel" / task_id
@@ -141,6 +389,8 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
             f"执行 Kuikly 转小程序规划子任务 {task_id}：{description}。"
             f"只读共享产物，输出写入 {output_dir}；逐项给出 source_id、源码/目标证据、"
             "阻塞项和建议，不修改目标业务代码或共享 JSON，不宣布门禁通过。"
+            f"先读紧凑索引 {planning_brief}；仅按分配的 source_id 定点查询 canonical JSON，"
+            "禁止整文件加载 source-analysis.refined.json。"
         )
         if task_id == "ui-components":
             prompt += (
@@ -148,19 +398,30 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
                 "行列/列表/Swiper/弹层布局摘要、主要数据源、资产、文案和目标组件策略；"
                 f"合并重复广告位或技术 wrapper 时写 disposition，完成后把 reviewed 产物写到 {output_file}。"
             )
-        inputs = [
-            str(work_dir / "source-analysis.refined.json"),
-            str(work_dir / "component-inventory.json"),
-            str(work_dir / "conversion-plan.json"),
-        ]
+        inputs = [str(planning_brief)]
+        if task_id == "target-reuse":
+            inputs.append(str(work_dir / "target-decisions.draft.json"))
+        elif task_id == "interactions":
+            inputs.append(str(work_dir / "interaction-contracts.draft.json"))
         if task_id == "ui-components":
-            inputs.extend([str(work_dir / "kotlin-ast.json"), str(ui_outline_draft)])
+            inputs.append(str(ui_outline_draft))
+        input_bytes = sum(
+            Path(item).stat().st_size
+            for item in inputs
+            if Path(item).is_file()
+        )
+        if input_bytes > MAX_PARALLEL_SHARED_INPUT_BYTES:
+            raise SystemExit(
+                f"task {task_id} inputs exceed 256 KiB; create a narrower source_id slice"
+            )
         tasks.append({
             "id": task_id,
             "status": previous.get("status", "pending"),
             "mode": "agent-readonly",
+            "context_policy": "fork_turns=none; compact brief first; canonical lookup by source_id only",
             "description": description,
             "inputs": inputs,
+            "input_bytes": input_bytes,
             "output_dir": str(output_dir),
             "output_file": str(output_file),
             "forbidden_writes": [
@@ -180,11 +441,17 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         "recommended_workers": workers if should_split else 1,
         "metrics": {
             "required_supporting": len(tiers),
+            "raw_atom_score": raw_score,
+            "decision_score": score,
             "source_files": len(source_files),
             "interactions": len(interactions),
+            "interaction_families": interaction_families,
             "components": len(components),
             "visual_items": len(visual),
             "static_demo_fast_path": static_demo,
+            "component_fast_path": component_fast_path,
+            "planning_brief_bytes": planning_brief.stat().st_size,
+            "parallel_shared_input_limit_bytes": MAX_PARALLEL_SHARED_INPUT_BYTES,
         },
         "lightweight_ui": {
             "required": lightweight_ui_required,

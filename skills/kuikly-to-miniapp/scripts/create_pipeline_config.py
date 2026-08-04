@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from internal.validation_cache import run_validator
+
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_MINIAPP = Path("/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro")
@@ -29,6 +31,17 @@ def slug_for(source: Path) -> str:
     value = re.sub(r"(Page|View)$", "", source.stem)
     value = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", value)
     return re.sub(r"[^a-zA-Z0-9]+", "_", value).strip("_").lower()
+
+
+def detect_source_kind(source: Path) -> str:
+    text = source.read_text(encoding="utf-8", errors="replace")
+    if re.search(r"@Page\s*\(", text):
+        return "page"
+    if re.search(r"\b(?:ComposeView|DeclarativeBaseView)\s*<", text):
+        return "component"
+    raise SystemExit(
+        "cannot determine whether source is a Kuikly page or component from its declaration"
+    )
 
 
 def infer_package(source: Path, miniapp: Path) -> str:
@@ -73,19 +86,30 @@ def execute_stage(stage: str, meta_path: Path) -> None:
     ui_outline = work / "ui-outline.json"
     plan = work / "conversion-plan.json"
     compiled = Path(meta["compiled_target"])
+    validation_evidence = work / "validation-evidence"
 
     if stage == "prepare":
-        run(
+        prepare_args = [
             sys.executable, str(SCRIPT_DIR / "prepare_conversion.py"), source,
             "--kuikly-root", meta["kuikly_root"], "--miniapp-root", str(miniapp),
             "--package-root", meta["package_root"], "--slug", meta["slug"],
-            "--target", str(target), "--work-dir", str(work), "--auto-escalate",
-        )
+            "--target", str(target), "--work-dir", str(work),
+        ]
+        if meta.get("accept_contract_boundaries"):
+            prepare_args.append("--accept-contract-boundaries")
+        run(*prepare_args)
     elif stage == "gate-ab":
         run(
             sys.executable, str(SCRIPT_DIR / "refine_source_analysis.py"),
             "--source-analysis", str(work / "source-analysis.json"),
             "--collector-analysis", str(work / "analysis.json"), "--output", str(analysis),
+        )
+        run(
+            sys.executable, str(SCRIPT_DIR / "enforce_generation_gates.py"),
+            "--stage", "analyze", "--source-analysis", str(analysis),
+            "--collector-analysis", str(work / "analysis.json"),
+            "--component-inventory", str(inventory), "--use-refined",
+            "--report-out", str(work / "gate-a.json"),
         )
         run(
             sys.executable, str(SCRIPT_DIR / "conversion_supervisor.py"),
@@ -109,9 +133,11 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--source-analysis", str(analysis), "--component-inventory", str(inventory),
             "--miniapp-root", str(miniapp), "--package-root", meta["package_root"],
             "--slug", meta["slug"], "--output", str(plan),
+            "--target-dir", str(target),
+            "--target-kind", meta["target_kind"],
             "--mapping-output", str(mapping), "--interactions-output", str(interactions),
         ]
-        if ui_outline.exists():
+        if meta.get("source_kind") == "page" and ui_outline.exists():
             resolve_args.extend(["--ui-outline", str(ui_outline)])
         run(*resolve_args)
         gate_args = [
@@ -122,7 +148,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--component-inventory", str(inventory), "--use-refined",
             "--report-out", str(work / "gate-b.json"),
         ]
-        if ui_outline.exists():
+        if meta.get("source_kind") == "page" and ui_outline.exists():
             gate_args.extend(["--ui-outline", str(ui_outline)])
         run(*gate_args)
     elif stage == "implementation":
@@ -139,32 +165,59 @@ def execute_stage(stage: str, meta_path: Path) -> None:
                     "implementation_queue": plan_document.get("implementation_queue") or [],
                 }, ensure_ascii=False))
                 raise SystemExit(2)
-            run(
+            generator_args = [
                 sys.executable, str(SCRIPT_DIR / "generate_taro_from_ir.py"),
-                "--plan", str(plan), "--source-analysis", str(analysis), "--register-route",
-            )
+                "--plan", str(plan), "--source-analysis", str(analysis),
+            ]
+            if meta.get("target_kind") == "page":
+                generator_args.append("--register-route")
+            run(*generator_args)
     elif stage == "pre-delivery":
         run(
             sys.executable, str(SCRIPT_DIR / "sync_mapping_evidence.py"),
             "--mapping", str(mapping), "--target", str(target),
         )
-        run(
-            sys.executable, str(SCRIPT_DIR / "compare_component_coverage.py"),
-            "--inventory", str(inventory), "--mapping", str(mapping),
-            "--target", str(target), "--compiled-target", str(compiled),
-            "--output", str(work / "component-coverage.json"), "--strict",
-        )
-        run(
+        ui_output = work / "ui-source-target-validation.json"
+        ui_command = [
             sys.executable, str(SCRIPT_DIR / "validate_ui_source_target_matrix.py"),
             "--source-analysis", str(analysis),
             "--matrix", str(target / "ui-source-target-matrix.json"),
             "--target", str(target), "--miniapp-root", str(miniapp),
-            "--output", str(work / "ui-matrix-validation.json"), "--strict",
+            "--output", str(ui_output), "--strict",
+        ]
+        ui_result = run_validator(
+            "ui-source-target",
+            ui_command,
+            inputs=[
+                analysis,
+                target / "ui-source-target-matrix.json",
+                target,
+                miniapp / "config" / "index.js",
+            ],
+            outputs=[ui_output],
+            evidence_path=validation_evidence / "ui-source-target.json",
         )
-        run(
+        if ui_result.returncode:
+            raise SystemExit(ui_result.returncode)
+        pre_delivery_command = [
             sys.executable, str(SCRIPT_DIR / "validate_pre_delivery.py"),
             "--miniapp-root", str(miniapp), "--target", str(target), "--no-eslint-fix",
+        ]
+        pre_delivery_result = run_validator(
+            "pre-delivery-source",
+            pre_delivery_command,
+            inputs=[
+                target,
+                miniapp / "package.json",
+                miniapp / ".eslintrc",
+                miniapp / ".eslintrc.js",
+                miniapp / "src" / "app.jsx",
+            ],
+            outputs=[],
+            evidence_path=validation_evidence / "pre-delivery-source.json",
         )
+        if pre_delivery_result.returncode:
+            raise SystemExit(pre_delivery_result.returncode)
     elif stage == "runtime":
         run(
             sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
@@ -182,6 +235,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--build-evidence", str(work / "build-evidence.json"),
             "--runtime-results", str(work / "runtime-results.json"),
             "--target", str(target), "--compiled-target", str(compiled),
+            "--validation-evidence-dir", str(validation_evidence),
             "--report-out", str(work / "gate-c.json"), "--runtime-unavailable",
         )
     elif stage == "finalize":
@@ -205,7 +259,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--source-analysis", str(selected_analysis), "--mapping", str(selected_mapping),
             "--source", source, "--miniapp-root", str(miniapp),
             "--target", str(target), "--compiled-target", str(compiled),
-            "--output-md", str(work / "conversion-report.md"),
+            "--output-md", str(target / "conversion-report.md"),
             "--strict",
             allow_blocked=True,
         )
@@ -238,11 +292,17 @@ def main() -> None:
     parser.add_argument("--target")
     parser.add_argument("--package-root")
     parser.add_argument("--slug")
+    parser.add_argument("--target-kind", choices=("page", "component"))
     parser.add_argument("--miniapp-root", default=str(DEFAULT_MINIAPP))
     parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY))
     parser.add_argument("--work-dir")
     parser.add_argument("--output")
     parser.add_argument("--run", action="store_true")
+    parser.add_argument(
+        "--accept-contract-boundaries",
+        action="store_true",
+        help="Accept reviewed component contract leaves during prepare",
+    )
     parser.add_argument("--mode", choices=("auto", "create", "sync"), default="auto")
     parser.add_argument("--execute-stage", choices=(
         "prepare", "gate-ab", "implementation", "pre-delivery",
@@ -271,19 +331,39 @@ def main() -> None:
     if not source.is_file() or source.suffix != ".kt":
         raise SystemExit(f"source must be an existing Kotlin file: {source}")
     miniapp = Path(args.miniapp_root).resolve()
+    source_kind = detect_source_kind(source)
     page_slug = args.slug or slug_for(source)
     package_root = args.package_root or infer_package(source, miniapp)
     app_text = (miniapp / "src" / "app.jsx").read_text(encoding="utf-8")
     if not (miniapp / "src" / package_root).is_dir() or f"root: '{package_root}'" not in app_text:
         raise SystemExit(f"subpackage is not registered in src/app.jsx: {package_root}")
-    target = (
-        Path(args.target).resolve()
-        if args.target
-        else miniapp / "src" / package_root / "pages" / page_slug
-    )
-    expected = miniapp / "src" / package_root / "pages" / page_slug
-    if target != expected:
+    target_kind = args.target_kind
+    if args.target:
+        explicit_target = Path(args.target).resolve()
+        package_base = miniapp / "src" / package_root
+        if target_kind is None:
+            if explicit_target == package_base / "pages" or (package_base / "pages") in explicit_target.parents:
+                target_kind = "page"
+            elif explicit_target == package_base / "components" or (package_base / "components") in explicit_target.parents:
+                target_kind = "component"
+            else:
+                raise SystemExit(
+                    "cannot infer --target-kind; target must be under the locked package pages/ or components/"
+                )
+    target_kind = target_kind or source_kind
+    target_parent = "pages" if target_kind == "page" else "components"
+    expected = miniapp / "src" / package_root / target_parent / page_slug
+    target = Path(args.target).resolve() if args.target else expected
+    if target_kind == "page" and target != expected:
         raise SystemExit(f"target path must equal locked page path: {expected}")
+    if target_kind == "component":
+        component_root = miniapp / "src" / package_root / "components"
+        try:
+            target.relative_to(component_root)
+        except ValueError as error:
+            raise SystemExit(
+                f"component target must stay under locked component root: {component_root}"
+            ) from error
     existing_target = any((target / name).exists() for name in ("index.jsx", "index.js", "index.tsx"))
     mode = "sync" if args.mode == "auto" and existing_target else "create" if args.mode == "auto" else args.mode
     if existing_target and mode == "create":
@@ -294,11 +374,19 @@ def main() -> None:
     if not existing_target and mode == "sync":
         raise SystemExit(f"sync mode requires an existing target: {target}")
     work = Path(args.work_dir).resolve() if args.work_dir else Path("/tmp/kuikly-to-miniapp") / page_slug
-    compiled = miniapp / "dist" / "weapp" / package_root / "pages" / page_slug
+    compiled_root = work / "target-build" / "weapp"
+    target_relative = target.relative_to(miniapp / "src")
+    compiled = compiled_root / target_relative
+    analysis = work / "source-analysis.refined.json"
+    mapping = work / "mapping-inventory.resolved.json"
+    inventory = work / "component-inventory.json"
+    interactions = work / "interaction-contracts.resolved.json"
     meta = {
         "source": str(source), "miniapp_root": str(miniapp), "kuikly_root": str(Path(args.kuikly_root).resolve()),
         "package_root": package_root, "slug": page_slug, "target": str(target),
+        "source_kind": source_kind, "target_kind": target_kind,
         "compiled_target": str(compiled), "work_dir": str(work), "mode": mode,
+        "accept_contract_boundaries": bool(args.accept_contract_boundaries),
     }
     meta_path = work / "pipeline-meta.json"
     write_json(meta_path, meta)
@@ -342,29 +430,68 @@ def main() -> None:
         },
         "target_lock": {
             "miniapp_root": str(miniapp), "package_root": package_root, "page_slug": page_slug,
-            "source_dir": str(target), "route": f"{package_root}/pages/{page_slug}/index",
-            "compiled_dir": str(compiled),
+            "source_kind": source_kind,
+            "target_kind": target_kind,
+            "source_dir": str(target),
+            "route": (
+                f"{package_root}/pages/{page_slug}/index"
+                if target_kind == "page" else None
+            ),
+            "compiled_root": str(compiled_root), "compiled_dir": str(compiled),
         },
         "stages": [
-            {"id": "prepare", "command": stage("prepare"), "inputs": [str(source)],
+            {"id": "prepare", "command": stage("prepare"),
+             "input_groups": {"analysis": [str(source)]},
              "outputs": [str(work / "source-analysis.json"), str(work / "component-inventory.json")]},
             {"id": "gate-ab", "command": stage("gate-ab"),
-             "inputs": [str(work / "source-analysis.json"), str(work / "task-graph.json")],
-             "outputs": [str(work / "conversion-plan.json"), str(work / "gate-b.json")]},
-            {"id": "implementation", "command": stage("implementation"), "inputs": [str(work / "conversion-plan.json")],
+             "input_groups": {"analysis": [
+                 str(work / "analysis.json"), str(work / "source-analysis.json"),
+                 str(work / "component-inventory.json"), str(work / "task-graph.json"),
+             ]},
+             "outputs": [
+                 str(work / "gate-a.json"), str(work / "conversion-plan.json"),
+                 str(work / "gate-b.json"),
+             ]},
+            {"id": "implementation", "command": stage("implementation"),
+             "input_groups": {"analysis": [str(work / "conversion-plan.json")]},
              "outputs": [str(target / "index.jsx"), str(target / "index.scss")]},
-            {"id": "pre-delivery", "command": stage("pre-delivery"), "inputs": [str(target)],
-             "outputs": [str(work / "component-coverage.json"), str(work / "ui-matrix-validation.json")]},
-            {"id": "build", "cwd": str(miniapp), "command": ["npm", "run", "build:weapp"],
-             "inputs": [str(target)], "outputs": [str(compiled)],
+            {"id": "pre-delivery", "command": stage("pre-delivery"),
+             "input_groups": {
+                 "analysis": [str(analysis), str(mapping), str(inventory)],
+                 "target": [str(target)],
+             },
+             "outputs": [
+                 str(work / "ui-source-target-validation.json"),
+                 str(work / "validation-evidence" / "ui-source-target.json"),
+                 str(work / "validation-evidence" / "pre-delivery-source.json"),
+             ]},
+            {"id": "build", "cwd": str(work), "command": [
+                sys.executable, str(SCRIPT_DIR / "targeted_taro_build.py"),
+                "--miniapp-root", str(miniapp), "--target", str(target),
+                "--kind", target_kind, "--output-root", str(compiled_root),
+                "--manifest", str(work / "target-build-manifest.json"),
+             ],
+             "input_groups": {"target": [str(target)]},
+             "outputs": [str(compiled), str(work / "target-build-manifest.json")],
              "hash_paths": [str(target)], "artifact_paths": [str(compiled)],
              "evidence_out": str(work / "build-evidence.json")},
-            {"id": "runtime", "command": stage("runtime"), "inputs": [str(work / "interaction-contracts.resolved.json")],
+            {"id": "runtime", "command": stage("runtime"),
+             "input_groups": {"analysis": [str(work / "interaction-contracts.resolved.json")]},
              "outputs": [str(work / "runtime-results.json")]},
-            {"id": "gate-c", "command": stage("gate-c"), "inputs": [str(target), str(compiled)],
+            {"id": "gate-c", "command": stage("gate-c"),
+             "input_groups": {
+                 "analysis": [str(analysis), str(mapping), str(inventory), str(interactions),
+                              str(work / "runtime-results.json")],
+                 "target": [str(target)],
+                 "artifacts": [str(compiled), str(work / "build-evidence.json")],
+             },
              "outputs": [str(work / "gate-c.json")]},
-            {"id": "finalize", "command": stage("finalize"), "inputs": [str(work)],
-             "outputs": [str(work / "conversion-report.md")]},
+            {"id": "finalize", "command": stage("finalize"),
+             "input_groups": {
+                 "analysis": [str(analysis), str(mapping), str(work / "gate-c.json")],
+                 "artifacts": [str(work / "build-evidence.json"), str(work / "runtime-results.json")],
+             },
+             "outputs": [str(target / "conversion-report.md")]},
         ],
     }
     config_path = Path(args.output).resolve() if args.output else work / "pipeline-config.json"
@@ -372,6 +499,7 @@ def main() -> None:
     print(json.dumps({
         "config": str(config_path), "target": str(target),
         "package_root": package_root, "mode": mode,
+        "source_kind": source_kind, "target_kind": target_kind,
     }, ensure_ascii=False))
     if args.run:
         run(

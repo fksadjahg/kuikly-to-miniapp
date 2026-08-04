@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -23,6 +24,7 @@ STAGE_ORDER = (
     "gate-c",
     "finalize",
 )
+HASH_IGNORED_NAMES = {"conversion-report.md"}
 
 
 def read_json(path: Path) -> dict:
@@ -50,7 +52,11 @@ def files_for(values: list[str], cwd: Path) -> list[Path]:
         if path.is_file():
             files.append(path)
         elif path.is_dir():
-            files.extend(item for item in path.rglob("*") if item.is_file())
+            files.extend(
+                item
+                for item in path.rglob("*")
+                if item.is_file() and item.name not in HASH_IGNORED_NAMES
+            )
     return sorted(set(files))
 
 
@@ -58,6 +64,22 @@ def content_hash(values: list[str], cwd: Path) -> str:
     digest = hashlib.sha256()
     for path in files_for(values, cwd):
         digest.update(str(path).encode())
+        if path.suffix == ".json" and "mapping-inventory" in path.name:
+            try:
+                document = read_json(path)
+                if isinstance(document, dict):
+                    # finalize writes a timestamped audit projection back into
+                    # the mapping. It is output evidence, not a semantic input,
+                    # and must not invalidate Gate C/finalize on every resume.
+                    document = dict(document)
+                    document.pop("audit", None)
+                    digest.update(json.dumps(
+                        document, ensure_ascii=False, sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode())
+                    continue
+            except (OSError, json.JSONDecodeError):
+                pass
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
@@ -83,29 +105,57 @@ def resolve_path(value: str, cwd: Path) -> Path:
 def normalize_target_lock(value: object, cwd: Path) -> dict:
     if not isinstance(value, dict):
         raise SystemExit("complete pipeline config requires target_lock")
-    required = ("miniapp_root", "package_root", "page_slug", "source_dir", "route", "compiled_dir")
+    source_kind = str(value.get("source_kind") or "page")
+    if source_kind not in {"page", "component"}:
+        raise SystemExit(f"unsupported target_lock.source_kind: {source_kind}")
+    target_kind = str(value.get("target_kind") or source_kind)
+    if target_kind not in {"page", "component"}:
+        raise SystemExit(f"unsupported target_lock.target_kind: {target_kind}")
+    required = ["miniapp_root", "package_root", "page_slug", "source_dir", "compiled_dir"]
+    if target_kind == "page":
+        required.append("route")
     missing = [key for key in required if not str(value.get(key) or "").strip()]
     if missing:
         raise SystemExit("target_lock is missing: " + ", ".join(missing))
     miniapp_root = resolve_path(value["miniapp_root"], cwd)
     package_root = str(value["package_root"]).strip("/")
     page_slug = str(value["page_slug"]).strip("/")
-    expected_source = (miniapp_root / "src" / package_root / "pages" / page_slug).resolve()
-    expected_route = f"{package_root}/pages/{page_slug}/index"
-    expected_compiled = (miniapp_root / "dist" / "weapp" / package_root / "pages" / page_slug).resolve()
+    source_dir = resolve_path(value["source_dir"], cwd)
+    compiled_root = resolve_path(
+        value.get("compiled_root") or str(miniapp_root / "dist" / "weapp"), cwd
+    )
+    if target_kind == "page":
+        expected_source = (miniapp_root / "src" / package_root / "pages" / page_slug).resolve()
+        expected_route = f"{package_root}/pages/{page_slug}/index"
+    else:
+        component_root = (miniapp_root / "src" / package_root / "components").resolve()
+        try:
+            source_dir.relative_to(component_root)
+        except ValueError as error:
+            raise SystemExit(
+                f"component target_lock.source_dir must stay under {component_root}"
+            ) from error
+        expected_source = source_dir
+        expected_route = None
+    source_relative = expected_source.relative_to(miniapp_root / "src")
+    expected_compiled = (compiled_root / source_relative).resolve()
     normalized = {
         "miniapp_root": str(miniapp_root),
         "package_root": package_root,
         "page_slug": page_slug,
-        "source_dir": str(resolve_path(value["source_dir"], cwd)),
-        "route": str(value["route"]).strip("/"),
+        "source_kind": source_kind,
+        "target_kind": target_kind,
+        "source_dir": str(source_dir),
+        "route": str(value.get("route") or "").strip("/") or None,
+        "compiled_root": str(compiled_root),
         "compiled_dir": str(resolve_path(value["compiled_dir"], cwd)),
     }
     expected = {
         "source_dir": str(expected_source),
-        "route": expected_route,
         "compiled_dir": str(expected_compiled),
     }
+    if target_kind == "page":
+        expected["route"] = expected_route
     drift = [
         f"{key}={normalized[key]!r}, expected {expected_value!r}"
         for key, expected_value in expected.items()
@@ -129,7 +179,10 @@ def validate_compiled_target(target_lock: Optional[dict]) -> dict:
         if not passed:
             diagnostics.append(f"compiled-artifact-missing:{path}")
 
-    app_json = Path(target_lock["miniapp_root"]) / "dist" / "weapp" / "app.json"
+    if target_lock.get("target_kind") == "component":
+        return {"passed": not diagnostics, "checks": checks, "diagnostics": diagnostics}
+
+    app_json = Path(target_lock["compiled_root"]) / "app.json"
     route_passed = False
     if app_json.is_file() and app_json.stat().st_size > 0:
         try:
@@ -148,18 +201,53 @@ def validate_compiled_target(target_lock: Optional[dict]) -> dict:
     return {"passed": not diagnostics, "checks": checks, "diagnostics": diagnostics}
 
 
-def stage_fingerprint(stage: dict, cwd: Path) -> str:
+def stage_input_hashes(stage: dict, cwd: Path) -> dict[str, str]:
+    groups = stage.get("input_groups")
+    if isinstance(groups, dict) and groups:
+        return {
+            str(name): content_hash(list(paths or []), cwd)
+            for name, paths in sorted(groups.items())
+        }
+    return {"default": content_hash(stage.get("inputs") or [], cwd)}
+
+
+def command_implementation_hash(stage: dict, cwd: Path) -> str:
+    command = stage.get("command") or []
+    digest = hashlib.sha256(json.dumps(command, sort_keys=True).encode())
+    candidates = []
+    if command:
+        candidates.append(command[0])
+    if len(command) > 1 and Path(command[0]).name.startswith("python"):
+        candidates.append(command[1])
+    for value in candidates:
+        path = resolve_path(value, cwd)
+        if path.is_file():
+            digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def stage_fingerprint(
+    stage: dict,
+    cwd: Path,
+    input_hashes: Optional[dict[str, str]] = None,
+) -> str:
     payload = {
-        "command": stage.get("command"),
+        "command_hash": command_implementation_hash(stage, cwd),
         "manual": stage.get("manual", False),
-        "input_hash": content_hash(stage.get("inputs") or [], cwd),
+        "input_hashes": input_hashes or stage_input_hashes(stage, cwd),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def run_stage(stage: dict, cwd: Path, target_lock: Optional[dict] = None) -> dict:
+def run_stage(
+    stage: dict,
+    cwd: Path,
+    target_lock: Optional[dict] = None,
+    input_hashes: Optional[dict[str, str]] = None,
+) -> dict:
     stage_id = stage["id"]
     started = dt.datetime.now(dt.timezone.utc)
+    started_monotonic = time.monotonic()
     if stage.get("manual"):
         ready = outputs_exist(stage.get("outputs") or [], cwd)
         return {
@@ -167,6 +255,8 @@ def run_stage(stage: dict, cwd: Path, target_lock: Optional[dict] = None) -> dic
             "exit_code": 0 if ready else None,
             "started_at": started.isoformat(),
             "ended_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "elapsed_seconds": round(time.monotonic() - started_monotonic, 6),
+            "input_hashes": input_hashes or stage_input_hashes(stage, cwd),
             "message": (
                 "manual implementation outputs are present"
                 if ready
@@ -204,6 +294,8 @@ def run_stage(stage: dict, cwd: Path, target_lock: Optional[dict] = None) -> dic
         "stderr": result.stderr[-8000:],
         "started_at": started.isoformat(),
         "ended_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "elapsed_seconds": round(time.monotonic() - started_monotonic, 6),
+        "input_hashes": input_hashes or stage_input_hashes(stage, cwd),
     }
     if artifact_validation is not None:
         stage_result["artifact_validation"] = artifact_validation
@@ -221,6 +313,7 @@ def write_build_evidence(stage: dict, cwd: Path, result: dict, path: Path) -> No
         "exit_code": result.get("exit_code"),
         "started_at": result.get("started_at"),
         "ended_at": result.get("ended_at"),
+        "elapsed_seconds": result.get("elapsed_seconds"),
         "source_paths": stage.get("hash_paths") or stage.get("inputs") or [],
         "source_hash": content_hash(stage.get("hash_paths") or stage.get("inputs") or [], cwd),
         "artifact_paths": stage.get("artifact_paths") or stage.get("outputs") or [],
@@ -251,6 +344,7 @@ def build_evidence_current(stage: dict, cwd: Path, target_lock: Optional[dict] =
 
 
 def main() -> None:
+    invocation_started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
     parser.add_argument("--state")
@@ -310,19 +404,22 @@ def main() -> None:
     state["target_lock"] = target_lock
     start_index = STAGE_ORDER.index(args.from_stage) if args.from_stage else 0
     blocked = None
-    upstream_executed = False
-
     for stage in stages:
         stage_id = stage["id"]
         if STAGE_ORDER.index(stage_id) < start_index:
             continue
         stage_cwd = Path(stage.get("cwd") or cwd)
         stage_cwd = stage_cwd.resolve() if stage_cwd.is_absolute() else (cwd / stage_cwd).resolve()
-        fingerprint = stage_fingerprint(stage, stage_cwd)
+        current_input_hashes = stage_input_hashes(stage, stage_cwd)
+        fingerprint = stage_fingerprint(stage, stage_cwd, current_input_hashes)
         previous = state["stages"].get(stage_id) or {}
+        invalidated_groups = sorted(
+            name
+            for name in set(previous.get("input_hashes") or {}) | set(current_input_hashes)
+            if (previous.get("input_hashes") or {}).get(name) != current_input_hashes.get(name)
+        )
         reusable = (
             not args.force
-            and not upstream_executed
             and previous.get("status") == "passed"
             and previous.get("fingerprint") == fingerprint
             and outputs_exist(stage.get("outputs") or [], stage_cwd)
@@ -330,12 +427,19 @@ def main() -> None:
         )
         if reusable:
             previous["resume"] = "reused"
+            previous["input_hashes"] = current_input_hashes
+            previous["invalidated_groups"] = []
+            previous["last_action_seconds"] = 0
+            previous["reuse_count"] = int(previous.get("reuse_count") or 0) + 1
             state["stages"][stage_id] = previous
             continue
-        result = run_stage(stage, stage_cwd, target_lock)
-        upstream_executed = True
+        result = run_stage(stage, stage_cwd, target_lock, current_input_hashes)
         result["fingerprint"] = fingerprint
         result["resume"] = "executed"
+        result["invalidated_groups"] = invalidated_groups or ["forced-or-first-run"]
+        result["last_action_seconds"] = result.get("elapsed_seconds", 0)
+        result["execution_count"] = int(previous.get("execution_count") or 0) + 1
+        result["reuse_count"] = int(previous.get("reuse_count") or 0)
         state["stages"][stage_id] = result
         state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
         if stage_id == "build":
@@ -349,7 +453,11 @@ def main() -> None:
             blocked = stage_id
             break
 
-    if blocked and blocked != "finalize":
+    blocked_status = (
+        (state.get("stages") or {}).get(blocked, {}).get("status")
+        if blocked else None
+    )
+    if blocked and blocked != "finalize" and blocked_status != "waiting-codex":
         finalize_stage = next((item for item in stages if item["id"] == "finalize"), None)
         if finalize_stage:
             finalize_cwd = Path(finalize_stage.get("cwd") or cwd)
@@ -358,9 +466,16 @@ def main() -> None:
                 if finalize_cwd.is_absolute()
                 else (cwd / finalize_cwd).resolve()
             )
-            finalize_result = run_stage(finalize_stage, finalize_cwd, target_lock)
-            finalize_result["fingerprint"] = stage_fingerprint(finalize_stage, finalize_cwd)
+            finalize_input_hashes = stage_input_hashes(finalize_stage, finalize_cwd)
+            finalize_result = run_stage(
+                finalize_stage, finalize_cwd, target_lock, finalize_input_hashes
+            )
+            finalize_result["fingerprint"] = stage_fingerprint(
+                finalize_stage, finalize_cwd, finalize_input_hashes
+            )
             finalize_result["resume"] = "forced-after-block"
+            finalize_result["invalidated_groups"] = ["forced-after-block"]
+            finalize_result["last_action_seconds"] = finalize_result.get("elapsed_seconds", 0)
             state["stages"]["finalize"] = finalize_result
 
     state["status"] = "complete" if blocked is None else state["stages"][blocked]["status"]
@@ -375,6 +490,21 @@ def main() -> None:
         str(state_path),
     ]
     state["updated_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+    state["timings"] = {
+        "last_invocation_seconds": round(time.monotonic() - invocation_started, 6),
+        "stages": {
+            stage_id: {
+                "elapsed_seconds": value.get("elapsed_seconds", 0),
+                "last_action_seconds": value.get("last_action_seconds", 0),
+                "resume": value.get("resume"),
+                "input_hashes": value.get("input_hashes") or {},
+                "invalidated_groups": value.get("invalidated_groups") or [],
+                "execution_count": value.get("execution_count", 0),
+                "reuse_count": value.get("reuse_count", 0),
+            }
+            for stage_id, value in state["stages"].items()
+        },
+    }
     write_json(state_path, state)
     print(json.dumps({"state": str(state_path), "status": state["status"], "resume_from": blocked}, ensure_ascii=False))
     if blocked:

@@ -1,5 +1,18 @@
 # 转换避坑记录
 
+## 章节路由
+
+实现前始终读取“回写规范”、§6、§9、§10；其余按能力和诊断读取：
+
+- render/循环/条件/白屏：§1、§7–8、§17–21、§23、§29。
+- 组件/slot/跨分包/样式作用域：§2–3、§16、§27、末尾“页面 SCSS”。
+- icon/图片/文案/几何/截图：§5、§11–13、§24、§26、§28、§32、§34。
+- request/MobX/loading：§14.3、§15、§31；路由：§4、§14.1、§35。
+- DTO/Swiper：§25；弹层/交互形态：§14.2、§33。
+
+完整选择规则见 [`../workflow/staged-reading.md`](../workflow/staged-reading.md)。命中错误标题
+关键词时读取完整条目和关联 validator，不得只复制修复片段。
+
 本文记录 Kuikly → Taro 2 转换过程中已经踩过、容易复发、或可能“构建通过但运行失败”的问题。它不是交付前总校验规范；交付前检查顺序见 `references/validation/delivery-validation.md`。
 
 使用方式：
@@ -443,7 +456,7 @@ renderGroup(group) {
 ```
 
 - 可自动校验：`validate_taro2_render_scope.py` 拒绝 `render*` 内 `(...|| []).map` / `.concat(...).map`。
-- 人工验证：`npm run build:weapp` 通过。
+- 人工验证：目标隔离构建通过；仅在发布/全应用回归要求下运行 `npm run build:weapp`。
 - 关联：`references/mapping/mapping-rules.md` §13、`references/miniapp/miniapp-framework.md` §7。
 
 ## 19. Taro 2：含 JSX 的变量未先赋 `null` 再条件赋值
@@ -465,7 +478,7 @@ if (hit) {
 ```
 
 - 可自动校验：`validate_taro2_render_scope.py` 拒绝 `let x = <`（JSX 初始值）。
-- 人工验证：完整 weapp build 通过。
+- 人工验证：目标隔离 weapp build 通过。
 - 关联：`references/mapping/mapping-rules.md` §13。
 
 ## 20. Taro 2：`.map(([a, b]) =>` 数组解构参数
@@ -490,7 +503,7 @@ if (hit) {
 
 ```bash
 python3 scripts/validate_taro2_render_scope.py <target-dir>
-# 再完整 build:weapp
+# 再对转换目标执行隔离构建；全量 build:weapp 仅用于明确的发布回归
 bash scripts/validate_output.sh <miniapp-root> <package> <slug>
 ```
 
@@ -557,15 +570,15 @@ handleHeaderEntranceTap = (e) => {
 - 人工验证：同数据下模块非空；金刚区/多页入口可左右滑且指示器变化。
 - 关联专章/脚本：`mapping-rules.md` PageList 行、`generation-gates.md`、本文件 §24。
 
-## 26. Kuikly dp 机械复制为 Taro 750 px，页面整体缩小约一半
+## 26. Kuikly 单位机械复制或统一走 rpx，页面整体缩小/字体语义错误
 
 - 现象：结构和数据都存在，但导航、搜索框、入口行、头像、字体和列表行整体约为源页面一半；375px 设备上，源端 `56dp` 行高被渲染成约 28px。
 - 流水线断点：mapping 视觉合同 | 实现兜底 | UI 截图校验未执行。
 - 报错/日志关键词：通常无编译错误；`designWidth: 750`、`56dp -> 56px`、整体缩小、字体过小、列表密度翻倍。
-- 共性根因：Kuikly 的 `dp` 接近设备物理逻辑像素，而 Taro 2 SCSS 数值会按项目 `designWidth` 转换。目标项目为 750 设计稿、截图视口为 375px 时，`1px` 设计值约为 0.5 物理像素；把源 `16dp` 机械写成 `16px` 会得到约 8px。
-- 错误过程：只抄数值并通过 build/WXML → 未生成 UI static matrix、未做同视口截图 → 把工程绿色误当视觉通过。
-- 正确过程：先读取目标 `config/index.js` 的 `designWidth`，建立页面级尺寸合同；在 750/375 场景下默认以 `Kuikly 1dp -> Taro 2px` 映射，再以同视口截图核对几何、字体和密度。非 750 设计宽度必须按实际视口比例计算，禁止固定套用 2 倍。
-- 可自动校验：Gate C 强制 `ui-static-matrix.json`，并自行运行 `parity_three_step_check.py --strict`；`validate_output.sh` 明示只验证工程产物。
+- 共性根因：Kuikly 数值被错误套用 750 设计稿倍率，而 JSX inline style 不经过 SCSS PostCSS；源端 `40` 被写成 `80rpx` 后会产生错误尺寸。SCSS 和 JSX 是不同渲染通道，不能共享同一个倍率 helper。
+- 错误过程：所有 Float 都走 `toRpx`，或 JSX 几何先乘 2 → build/WXML 通过 → 未检查最终实际像素 → 把工程绿色误当视觉通过。
+- 正确过程：转换目标源码的显式长度单位统一写 `px`，禁止手写 `rpx/rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`；JSX inline 的字体、iconfont、宽高、间距和圆角全部保持 Kuikly 源数值 `px`。`%` 仅用于有源码依据的比例布局。SCSS 仍按项目 pxtransform 契约记录源码值与编译值，不能把其换算规则带进 JSX。
+- 可自动校验：`ui-source-target-matrix` 为每条视觉值记录源语义和目标渲染通道；JSX inline 必须满足“源数值不变 + px”，`validate_pre_delivery.py` 对本次全部目标根目录拒绝任意 `rpx` token 和非 `px` 长度字面量。Gate C 继续强制 `ui-static-matrix.json` 和 `parity_three_step_check.py --strict`。
 - 人工验证：同账号、同数据、同视口并排截图，至少量取导航高、搜索高、入口行高、列表行高、头像直径和主字号。
 - 关联专章/脚本：`references/kuikly/kuikly-framework.md`、`references/miniapp/miniapp-framework.md`、`scripts/enforce_delivery_gates.py`、`scripts/parity_three_step_check.py`。
 
@@ -661,7 +674,7 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：无编译报错；表现为视觉对比失真（标题偏大/字重偏轻/留白偏多）
 - 共性根因：mapping 阶段只抄了「模块名 + 子节点树」，未把每个组件 `body()` 顶部根 `View` 的 `padding/height/justifyContent` 与标题 `Text` 的 `fontSize/fontWeight/color/lineHeight` 写进该组件的几何合同；实现阶段为省事抽了一组泛化 card/title 类直接套用，导致源端逐组件几何被一套共用样式抹平。属 §7.2.1 几何约束映射未按组件粒度落地 + §13 自创源端没有的可见 UI（多出的 margin/字号）。
 - 错误过程：所有模块根节点套 `.workbench-module-card` + 标题套 `.workbench-module-title`（32px/600/24px margin）。
-- 正确过程：每个组件按源 `body()` 自带几何独立落 SCSS——标题 `28rpx/700/#1a1a1a/line-height 42rpx`、标题行 `height 88rpx justifyContentCenter`（常用功能）或 `padding 23rpx 32rpx justifyContentSpaceBetween`（销售单）；计数项 `flex:1` 数字 `40rpx/500` 标签 `24rpx`；不引入跨模块共用 card/title 类。
+- 正确过程：每个组件按源 `body()` 自带几何独立落 SCSS，所有像素字面量写 `px`；标题、标题行、padding、计数与标签分别保留自己的源端责任，不引入跨模块共用 card/title 类。
 - 可自动校验：扩展 `validate_ui_static_matrix.py` / `validate_ui_source_target_matrix.py`，对每个组件断言「目标根节点不引用泛化 module-card/module-title 类，且标题 fontSize/fontWeight 与源 `body()` 一致」。
 - 人工验证：源截图与目标截图逐模块对比标题字号、字重、上下留白。
 - 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1（几何约束）、§7.4 规则 C（不自创源端没有的可见 UI）、§13；`references/validation/conversion-audit.md`。

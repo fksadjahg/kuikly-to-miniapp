@@ -38,12 +38,32 @@ def compiled_components(compiled: Path | None):
     names = set()
     if not compiled or not compiled.exists():
         return names
-    for path in compiled.rglob("*.json"):
+    build_root = next(
+        (item for item in [compiled, *compiled.parents] if (item / "app.json").is_file()),
+        None,
+    )
+    queue = list(compiled.rglob("*.json")) if compiled.is_dir() else [compiled.with_suffix(".json")]
+    seen = set()
+    while queue:
+        path = queue.pop(0)
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
             continue
-        names.update((data.get("usingComponents") or {}).keys())
+        using_components = data.get("usingComponents") or {}
+        names.update(using_components.keys())
+        for reference in using_components.values():
+            if not isinstance(reference, str) or reference.startswith("plugin://"):
+                continue
+            if reference.startswith("/") and build_root is not None:
+                child = build_root / reference.lstrip("/")
+            else:
+                child = path.parent / reference
+            child_json = child if child.suffix == ".json" else child.with_suffix(".json")
+            queue.append(child_json.resolve())
     return names
 
 

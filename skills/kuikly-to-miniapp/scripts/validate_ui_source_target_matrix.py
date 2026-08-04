@@ -15,6 +15,7 @@ NON_EXACT = {"dynamic", "platform", "accepted-difference"}
 JSX_CLASS_RE = re.compile(
     r"className\s*=\s*(?:[\"'](?P<quoted>[^\"']+)[\"']|\{\s*`(?P<template>[^`]*)`\s*\})"
 )
+RPX_LITERAL_RE = re.compile(r"(?<![\w-])-?(?:\d+(?:\.\d+)?|\.\d+)\s*rpx\b", re.I)
 
 
 def load_json(path: Path):
@@ -66,15 +67,26 @@ def read_design_width(miniapp_root: Path | None):
     return float(match.group("value")) if match else None
 
 
-def resolve_target_file(target: Path, raw_path):
+def resolve_target_file(target: Path, raw_path, miniapp_root: Path | None = None):
     if not raw_path:
         return None
     candidate = Path(raw_path)
     if not candidate.is_absolute():
-        candidate = target / candidate
+        candidate = (
+            miniapp_root / candidate
+            if miniapp_root is not None and candidate.parts[:1] == ("src",)
+            else target / candidate
+        )
     try:
         resolved = candidate.resolve()
-        resolved.relative_to(target.resolve())
+        allowed_roots = [target.resolve()]
+        if miniapp_root is not None:
+            allowed_roots.append(miniapp_root.resolve())
+        if not any(
+            resolved == root or root in resolved.parents
+            for root in allowed_roots
+        ):
+            return None
     except (OSError, ValueError):
         return None
     return resolved
@@ -103,9 +115,9 @@ def source_fact_value(constraint):
     return first_number(constraint.get("expression"))
 
 
-def validate_evidence(row, target, errors):
+def validate_evidence(row, target, errors, miniapp_root=None):
     source_id = str(row.get("source_id") or "missing")
-    target_file = resolve_target_file(target, row.get("target_file"))
+    target_file = resolve_target_file(target, row.get("target_file"), miniapp_root)
     if not target_file or not target_file.is_file():
         errors.append(f"{source_id}: target_file missing/outside target")
         return None
@@ -141,21 +153,37 @@ def validate_style(row, constraint, text, scale, tolerance, errors):
     if not prop or target_value is None:
         errors.append(f"{source_id}: exact style row requires target_property and target_value")
         return
-    block = selector_block(text, str(row.get("target_locator") or ""))
-    if block is None:
-        errors.append(f"{source_id}: selector block not found")
-        return
-    declaration = re.search(
-        rf"(?:^|[;{{\s]){re.escape(prop)}\s*:\s*([^;}}]+)", block, re.MULTILINE
+    render_channel = str(row.get("render_channel") or "scss-postcss")
+    semantic = str(
+        row.get("source_semantic")
+        or ("font-metric" if constraint.get("constraint") == "fontSize" else "geometry")
     )
-    if not declaration:
-        errors.append(f"{source_id}: CSS property {prop!r} not found in selector")
-        return
-    actual = declaration.group(1).strip()
-    if str(target_value).replace(" ", "") != actual.replace(" ", ""):
-        errors.append(
-            f"{source_id}: declared target_value={target_value!r}, actual CSS={actual!r}"
+    if render_channel == "scss-postcss":
+        block = selector_block(text, str(row.get("target_locator") or ""))
+        if block is None:
+            errors.append(f"{source_id}: selector block not found")
+            return
+        declaration = re.search(
+            rf"(?:^|[;{{\s]){re.escape(prop)}\s*:\s*([^;}}]+)", block, re.MULTILINE
         )
+        if not declaration:
+            errors.append(f"{source_id}: CSS property {prop!r} not found in selector")
+            return
+        actual = declaration.group(1).strip()
+        if str(target_value).replace(" ", "") != actual.replace(" ", ""):
+            errors.append(
+                f"{source_id}: declared target_value={target_value!r}, actual CSS={actual!r}"
+            )
+    elif render_channel == "jsx-inline":
+        target_expression = str(row.get("target_expression") or "")
+        if not target_expression or target_expression not in text:
+            errors.append(
+                f"{source_id}: jsx-inline style requires a present target_expression"
+            )
+            return
+    else:
+        errors.append(f"{source_id}: unsupported render_channel={render_channel!r}")
+        return
     source_values = numeric_values(
         constraint.get("source_value")
         if constraint.get("source_value") is not None
@@ -175,13 +203,38 @@ def validate_style(row, constraint, text, scale, tolerance, errors):
         for index, (source_value, actual_target) in enumerate(
             zip(source_values, target_values), 1
         ):
-            expected = source_value * scale
+            preserve_source_unit = conversion == "identity" or render_channel == "jsx-inline"
+            expected = source_value if preserve_source_unit else source_value * scale
             if not math.isclose(actual_target, expected, abs_tol=tolerance):
                 errors.append(
                     f"{source_id}: pixel contract mismatch at value {index}; "
-                    f"source={source_value}dp, expected={expected:g} design px "
-                    f"at scale={scale:g}, actual={actual_target:g}"
+                    f"source={source_value}dp, expected={expected:g} "
+                    f"for {render_channel}/{semantic} at scale={scale:g}, "
+                    f"actual={actual_target:g}"
                 )
+        units = re.findall(r"-?\d+(?:\.\d+)?\s*([A-Za-z%]+)", str(target_value))
+        if render_channel == "jsx-inline":
+            expected_unit = "px"
+            wrong_units = [unit for unit in units if unit != expected_unit]
+            if not units or wrong_units:
+                errors.append(
+                    f"{source_id}: jsx-inline {semantic} requires {expected_unit}; "
+                    f"target_value={target_value!r}"
+                )
+
+
+def validate_no_rpx_source(target, errors):
+    """转换目标源码统一写 px；禁止绕过矩阵残留任意 rpx 像素字面量。"""
+    for path in sorted(target.rglob("*")):
+        if path.suffix not in {".js", ".jsx", ".ts", ".tsx", ".css", ".scss"} or not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for match in RPX_LITERAL_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"target source uses forbidden rpx literal: "
+                f"{path.relative_to(target)}:{line} {match.group(0)!r}; use px"
+            )
 
 
 def validate_reverse_target_coverage(target, matrix_rows, errors):
@@ -256,7 +309,7 @@ def main():
         if not row:
             errors.append(f"{identifier}: UI node has no matrix row")
             continue
-        text = validate_evidence(row, target, errors)
+        text = validate_evidence(row, target, errors, miniapp_root)
         if text is None:
             continue
         source_conditions = node.get("conditions") or []
@@ -288,13 +341,14 @@ def main():
         if not row:
             errors.append(f"{identifier}: visual constraint has no matrix row")
             continue
-        text = validate_evidence(row, target, errors)
+        text = validate_evidence(row, target, errors, miniapp_root)
         before = len(errors)
         if text is not None and constraint.get("constraint") != "compose-view-presence":
             validate_style(row, constraint, text, scale, args.tolerance, errors)
         if text is not None and len(errors) == before:
             covered_constraints += 1
 
+    validate_no_rpx_source(target, errors)
     validate_reverse_target_coverage(target, matrix_rows, errors)
 
     summary = {

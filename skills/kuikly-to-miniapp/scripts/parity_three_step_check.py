@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enforce Kuikly↔miniapp parity three-step evidence in conversion-report.json.
+"""Enforce Kuikly↔miniapp parity evidence in a work-directory mapping JSON.
 
 Steps (see references/validation/delivery-validation.md):
   1. UI fidelity
@@ -153,7 +153,7 @@ def summarize_contracts(path: Path | None) -> dict:
 
 def main():
     parser = argparse.ArgumentParser(description="Check / init three-step parity_validation block")
-    parser.add_argument("--report", required=True, help="conversion-report.json path")
+    parser.add_argument("--report", required=True, help="Work-directory mapping evidence JSON path")
     parser.add_argument(
         "--interaction-contracts",
         help="optional interaction-contracts.json for summary hints",

@@ -39,6 +39,14 @@ README 里需要明确区分“入口”和“后续流程”。当前实际执�
 1. `SKILL.md` 接收用户请求，要求的最小输入只有 Kotlin 绝对路径。
 2. `prepare_conversion.py` 创建 `/tmp/kuikly-to-miniapp/<slug>/` 工作区，并生成 `conversion-request.json`、`analysis.json`、`source-context.md`、`source-analysis.json`、`kotlin-ast.json`、`component-inventory.json`、`interaction-contracts.draft.json`、IR draft、target candidates 和 mapping draft；多区域页面由 Supervisor 复用这些产物生成轻量 `ui-outline.draft.json`。
 3. Collector 明确分离 `candidate_source_files` 与 `entry_reachable_source_files`；默认语义分析和 component inventory 只消费入口可达集。Gate A 通过后按 [`task-orchestration.md`](./skills/kuikly-to-miniapp/references/workflow/task-orchestration.md) 拆分证据任务；多区域页面会保留 `ui-components` 任务，只审核一级模块的顺序、条件、粗布局、数据/资产/文案和目标策略，并合并成 `ui-outline.json`。交互草稿会过滤伪导航，但 Gate I2 拒绝空 action/result、占位文本、未声明的空 guard 和未审阅 branches。
+   单个无外部副作用的 ComposeView 走 `L1-component-fast-path`：按公开合同、gesture family、
+   正向业务文件和唯一依赖计算 decision score，不按 builtin/视觉原子重复计数；默认单 agent、无
+   页面级 outline。确需 worker 时只传不超过 256 KiB 的 planning brief/任务切片并使用
+   `fork_turns=none`。`source_kind` 与 `target_kind` 分离，组件源码仍可保留用户指定的 Demo page。
+   组件调用点会先全量发现，再按公开合同覆盖自动排序，最多两个代表调用点进入完整上下文；
+   context 超过 2 MiB 或前向候选超过 `max(12, reachable × 4)` 时 Gate A 硬阻断。全项目
+   Kotlin 符号索引缓存在 `/tmp/kuikly-to-miniapp/.cache/kotlin-index/`，文件 manifest 或
+   collector 实现变化时自动失效，页面扩容和同批组件复用同一索引。
    `demos|samples` 下无请求、无路由参数且只关闭当前页的展示型 Page 会分类为
    `static-component-demo`：只收集直接组件合同，不递归父类和视觉工具的私有依赖，
    Supervisor 也不会拆并行规划任务。`Module`、`Config` 等通用类型名不能单独形成
@@ -47,12 +55,21 @@ README 里需要明确区分“入口”和“后续流程”。当前实际执�
 5. `resolve_conversion_plan.py` 只批准可证明的 Gate B 合同；通过后
    `generate_taro_from_ir.py` 生成其已支持合同范围内的 Taro 源码、UI 矩阵和路由。动态合同不足会阻断，
    不会降级成占位业务代码。
-6. 实现阶段保持目标业务代码单写者，用 `sync_mapping_evidence.py`、`register_route.py` 等把代码、路由和 mapping 证据补齐。
-7. 交付前先由 `validate_pre_delivery.py` 使用项目本地 ESLint 安全 autofix 并重检，再对最终源码执行 Babel/import/export 检查；完整 `build:weapp`、共享报告写入、自动修复和最终门禁保持串行。`validate_output.sh` 只证明工程结构，不代表视觉还原通过。
-8. `run_conversion_pipeline.py` 用 `pipeline-state.json` 串联并恢复全流程，并用 `target_lock` 锁定源码、路由和编译目录；build 除退出码外还原子校验目标 JS/JSON/WXML 与编译路由，生成绑定源码/dist hash 的 `build-evidence.json`；`assert_terminal_delivery.py` 阻止非终态交付；`self_heal_loop.py` 用 `repair-ledger.json` 跨进程记录 Codex 修复轮次；`runtime_scenario_runner.py` 执行交互场景或保留 `pending-runtime`。
+6. 实现阶段保持目标业务代码单写者，用 `sync_mapping_evidence.py`、`register_route.py` 等把代码、路由和 mapping 证据补齐。转换目标源码的显式长度字面量统一使用 `px`，禁止 `rpx/rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`；`%` 仅用于有源码依据的比例布局，JSX inline 的字体和几何均保持 Kuikly 源数值，不做二次放大。
+7. 交付前先由 `validate_pre_delivery.py` 扫描本次新增或修改的全部页面、组件、Demo 目标目录，拒绝任意 `rpx` token 和非 `px` 长度字面量，
+   再使用项目本地 ESLint 安全 autofix 并重检，并执行 Babel/import/export 检查；默认用
+   `targeted_taro_build.py` 只构建转换目标及其依赖闭包。validator 统一在工作区
+   `validation-evidence/` 记录命令实现、逐输入/输出 hash、退出码和耗时；Gate C 只复用完全
+   未失效的成功证据，失败证据和 parity 仍重跑。全量 `build:weapp` 仅用于用户明确要求的发布/全应用回归。
+8. `run_conversion_pipeline.py` 用 `pipeline-state.json` 串联并恢复全流程，并用 `target_lock` 锁定源码、路由和编译目录；`analysis`、`target`、`artifacts` 输入组分别计算 hash，状态记录失效组、阶段耗时和执行/复用次数。build 除退出码外还原子校验目标 JS/JSON/WXML 与编译路由，生成绑定源码/dist hash 的 `build-evidence.json`；`assert_terminal_delivery.py` 阻止非终态交付；`self_heal_loop.py` 用 `repair-ledger.json` 跨进程记录 Codex 修复轮次；`runtime_scenario_runner.py` 执行交互场景或保留 `pending-runtime`。
+   `waiting-codex` 暂停不再强制 finalize；mapping hash 排除 finalize 写入的顶层 audit 投影，避免
+   Gate C/finalize 因时间戳自失效反复执行。目标锁同时记录 source/target kind，只有 page 目标
+   执行路由检查。
    Gate AB 的输入哈希同时包含 `task-graph.json`；任务由 pending 变成 merged 后会使
    阶段失效并恢复执行，不能继续复用旧的 `waiting-task-merge` 状态。
 9. 最后通过 `parity_three_step_check.py`、`adversarial_gap_check.py` 和 `finalize_conversion_report.py` 收口；后者统一执行内部审计并强制留下 `conversion-report.md`。
+   mapping、Gate、parity 和 audit JSON 只保留在 `/tmp/kuikly-to-miniapp/<slug>/` 工作区，
+   目标业务目录不再生成机器版转换报告。
 
 ### 简化理解
 
@@ -73,8 +90,8 @@ README 里需要明确区分“入口”和“后续流程”。当前实际执�
    多区域页面还必须提交已审核的轻量 UI outline；Gate B 校验一级模块覆盖、顺序与显示条件，
    并把 `ui-region:*` 按顺序放到 implementation queue 前部。像素和逐节点还原仍留在 Gate C。
 5. Codex 按 mapping 实现页面和组件，并用 `sync_mapping_evidence.py` 回填源码位置、目标位置和验证证据。迁移代码中的来源、生命周期、业务动作、适配层和 Taro 2 workaround 必须有中文维护性注释。
-6. 构建前先执行中文维护性注释门禁，再执行源码语法、import/export、路由和 Taro 2 render scope 检查；之后执行完整 `build:weapp` 和 WXML/递归组件产物检查。
-7. Gate C 独立重跑最终源码/ESLint、required+supporting 差集、组件覆盖、UI 静态矩阵和严格三步 parity，再验证 runtime 与所有 pending/差异处置；不能靠手写 `status=pass` 绕过真实命令。
+6. 构建前先执行中文维护性注释门禁，再执行源码语法、import/export、路由和 Taro 2 render scope 检查；之后隔离构建转换目标并执行 WXML/递归组件产物检查。
+7. Gate C 独立核对最终源码/ESLint、required+supporting 差集、组件覆盖、UI 静态矩阵和严格三步 parity，再验证 runtime 与所有 pending/差异处置；命令实现、输入和输出 hash 均未变化的成功 validator 可复用，parity 和失效项重跑，不能靠手写 `status=pass` 绕过真实命令。
 8. `finalize_conversion_report.py --strict` 无论通过或阻塞都生成相邻的中文 `conversion-report.md`。缺报告、关键 pending、missing、partial 或未接受差异时不得宣称转换完成。
 
 Gate B 与 Gate C 分离的原因是：规划阶段不能要求尚未生成的源码/编译证据，但交付阶段必须用真实实现和运行证据闭环。
@@ -86,7 +103,7 @@ Gate B 与 Gate C 分离的原因是：规划阶段不能要求尚未生成的�
 1. `self_heal_loop.py` 从 JSON 配置读取 `checks` 和 `fixers`。命令均使用 argv 数组执行，不经过 shell。
 2. 检查失败后，只调用 `match` 命中错误签名的已注册确定性修复器；修复成功后从第一项检查重新执行。
 3. 默认最多 3 轮，修复器默认不可重复执行，防止死循环和反复改写。
-4. 所有轮次写入 `self-heal-report.json`；传入 `--report` 时，还会追加到 `conversion-report.json` 的 `parity_validation.self_heal_log`。
+4. 所有轮次写入 `self-heal-report.json`；传入 `--report` 时，还会追加到工作区 mapping JSON 的 `parity_validation.self_heal_log`。
 5. 未匹配问题写入 `self-heal-candidates.jsonl`，状态为 `codex-repair-required`，主流程必须由 Codex 修复并重跑；修复器失败、重复失败或超限才进入最终阻断候选。
 6. 候选问题不会自动修改共享规则。只有完成稳定复现、增加 validator/fixer 回归测试并经过评审，才能回写 `conversion-pitfalls.md` 或增强公共脚本。
 
@@ -116,7 +133,7 @@ Gate B 与 Gate C 分离的原因是：规划阶段不能要求尚未生成的�
 python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/self_heal_loop.py \
   --config <target>/self-heal-config.json \
   --work-dir <target> \
-  --report <target>/conversion-report.json
+  --report /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json
 ```
 
 因此，目前能够自动发现命令可检测的问题、自动修复已注册的已知问题、自动重检并沉淀未知问题；业务语义、视觉差异、DevTools/真机证据以及新规则晋升仍需要 Codex 或人工判断。
@@ -156,21 +173,22 @@ skills/kuikly-to-miniapp/
 │   ├── resolve_conversion_plan.py                  # 解析 Gate B 工作单元或输出精确 blocker
 │   ├── generate_taro_from_ir.py                    # 从批准计划生成 Taro 源码、UI 矩阵和路由
 │   ├── run_conversion_pipeline.py                 # 锁定目标、恢复全流程并原子校验 build 产物
+│   ├── targeted_taro_build.py                      # 在隔离最小应用图中构建本次目标依赖闭包
 │   ├── assert_terminal_delivery.py                 # 阻止非终态流水线被交付
 │   ├── analyze_kuikly_page.py                     # 递归收集 Kuikly 源码、依赖、调用点、资源和 coverage
-│   ├── kotlin_ast_analyzer.py                     # 提取 Kotlin AST/UI 树并生成 preserve/inline 组件清单
-│   ├── analyze_source_semantics.py                # 生成参数、状态、生命周期、请求、UI 和执行关系分析
-│   ├── refine_source_analysis.py                  # 分配能力档位、处置框架符号并生成 refined analysis
+│   ├── kotlin_ast_analyzer.py                     # 提取 Kotlin AST/UI 树，识别 Row/Column 基础布局并生成边界清单
+│   ├── analyze_source_semantics.py                # 分析入口前向语义；代表调用方只进入挂载合同，不污染组件业务责任
+│   ├── refine_source_analysis.py                  # 分配能力档位；框架私有对象降噪、可见 UI/资产/文案继续纳入合同
 │   ├── draft_mapping_from_analysis.py             # 根据 refined analysis 生成 mapping 草稿和复用候选
 │   ├── interaction_contracts.py                   # 草拟、校验并核对交互合同及 runtime 结果
 │   ├── ui_outline.py                              # 草拟并校验一级 UI 模块、顺序、条件和粗布局
 │   ├── enforce_generation_gates.py                # 执行生成前 Gate A/B，阻止脏分析或不完整规划
-│   ├── generate_miniapp_page.py                   # 生成中性 Taro 页面骨架和 conversion-report.json
+│   ├── generate_miniapp_page.py                   # 生成中性 Taro 页面骨架和唯一 Markdown 报告
 │   ├── register_route.py                          # 向 app.jsx 指定分包安全追加页面路由
 │   ├── sync_mapping_evidence.py                   # 根据目标源码回填 mapping 实现状态和双向证据
-│   ├── compare_component_coverage.py              # 比较源组件边界、mapping、目标 JSX 和编译组件图
+│   ├── compare_component_coverage.py              # 比较源组件边界、mapping、目标 JSX 和递归 usingComponents 编译图
 │   ├── validate_ui_static_matrix.py               # 从源分析生成并保留逐节点、内容、条件和视觉属性矩阵草稿
-│   ├── validate_ui_source_target_matrix.py        # 反查真实 JSX/SCSS，校验所有节点证据和 dp→设计稿像素合同
+│   ├── validate_ui_source_target_matrix.py        # 反查页面及项目内导入组件的真实 JSX/SCSS，校验所有节点证据和 dp→设计稿像素合同
 │   ├── adversarial_gap_check.py                   # 对 required/supporting 源能力执行独立差集检查
 │   ├── parity_three_step_check.py                 # 初始化并严格校验 UI/交互/组件三步 parity 结果
 │   ├── enforce_delivery_gates.py                  # 独立重算源码、差集、组件、UI/parity 后执行 Gate C
@@ -185,7 +203,8 @@ skills/kuikly-to-miniapp/
 │   ├── finalize_conversion_report.py              # 强制收口：成功或阻塞都保证 conversion-report.md 落盘
 │   ├── batch_pages.py                             # detect/sync 子命令统一批量发现、脚手架、报告和路由
 │   └── internal/
-│       └── conversion_audit.py                    # finalize 专用的覆盖、差异、评分和交付审计实现
+│       ├── conversion_audit.py                    # finalize 专用审计；识别 ComposeAttr 字段并计算覆盖、差异和评分
+│       └── validation_cache.py                    # 绑定命令/输入/输出 hash 的 validator 证据复用
 └── tests/
     ├── test_conversion_pipeline.py                # AST、Gate、注释、自愈、批量链路和文档契约回归测试
     ├── golden/
@@ -201,7 +220,7 @@ skills/kuikly-to-miniapp/
                 └── index.json                     # 编译 usingComponents 图 fixture
 ```
 
-References 不再维护第二份目录 README。按 [`staged-reading.md`](./skills/kuikly-to-miniapp/references/workflow/staged-reading.md) 在对应阶段读取：
+References 不再维护第二份目录 README。按 [`staged-reading.md`](./skills/kuikly-to-miniapp/references/workflow/staged-reading.md) 的阶段表和能力章节路由按需读取；不再要求为当前页面加载无关 mapping/pitfalls：
 
 - [`toolchain-workflow.md`](./skills/kuikly-to-miniapp/references/workflow/toolchain-workflow.md)：层级输入输出和自动化边界。
 - [`generation-gates.md`](./skills/kuikly-to-miniapp/references/workflow/generation-gates.md)：Gate A/B/C 的证据要求。
@@ -224,8 +243,8 @@ References 不再维护第二份目录 README。按 [`staged-reading.md`](./skil
 | 分级与规划 | `refine_source_analysis.py`、`draft_mapping_from_analysis.py`、`kotlin_ast_analyzer.py`、`interaction_contracts.py`、`ui_outline.py` | required/supporting 分级、mapping 草稿、组件边界、交互合同和轻量 UI 模块顺序 |
 | 生成与集成 | `generate_miniapp_page.py`、`sync_mapping_evidence.py`、`register_route.py` | 安全脚手架、实现证据同步、路由注册 |
 | Gate A/B/C | `enforce_generation_gates.py`、`compare_component_coverage.py`、`validate_ui_static_matrix.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 分别验证分析/规划、组件、UI 矩阵草稿、逐节点源码/像素合同和最终交付 |
-| 构建与产物 | `validate_maintainability_comments.py`、`validate_pre_delivery.py`、`validate_taro2_render_scope.py`、`validate_taro2_wxml_bindings.py`、`validate_source_target_contracts.py`、`validate_output.sh` | 中文维护性注释门禁、源码工程正确性、Taro 2/WXML、DTO/Swiper 和递归组件产物 |
-| 流水线与自检 | `run_conversion_pipeline.py`、`assert_terminal_delivery.py`、`self_heal_loop.py` | 目标锁、阶段恢复、原子 build/路由证据、终态交付门禁、确定性修复、Codex 修复计数和候选沉淀 |
+| 构建与产物 | `targeted_taro_build.py`、`validate_maintainability_comments.py`、`validate_pre_delivery.py`、`validate_taro2_render_scope.py`、`validate_taro2_wxml_bindings.py`、`validate_source_target_contracts.py`、`validate_output.sh` | 目标隔离构建、中文维护性注释门禁、源码工程正确性、Taro 2/WXML、DTO/Swiper 和递归组件产物 |
+| 流水线与自检 | `create_pipeline_config.py`、`run_conversion_pipeline.py`、`assert_terminal_delivery.py`、`self_heal_loop.py`、`internal/validation_cache.py` | 生成绑定 canonical 分析路径的八阶段配置并透传已人工审查的组件 contract boundary，处理分组输入失效、阶段耗时/恢复、hash 绑定 validator 复用、终态门禁和有界修复 |
 | 运行场景 | `runtime_scenario_runner.py`、`interaction_contracts.py` | 搜索/排序/弹框/loading/error 等 driver 场景和 runtime 合同证据 |
 | 审计与报告 | `adversarial_gap_check.py`、`parity_three_step_check.py`、`finalize_conversion_report.py` | 独立缺口检查、UI/交互/组件 parity、内部评分和中文报告 |
 | 批量辅助 | `batch_pages.py detect|sync` | 只用于明确要求的批量发现/脚手架；逐页执行 prepare、显式 scaffold 门禁、路由注册和阻塞报告落盘，不代表完整转换 |

@@ -174,7 +174,17 @@ def classify_tier(
                 return "required"
 
     if layer == "framework":
-        return "noise" if category in {"computed", "method"} else "supporting"
+        # 外部 Foundation/manager/child-component 的私有对象留在源码和组件边界证据中，
+        # 但不应逐字段膨胀为入口组件的 required/supporting 责任。可见 UI、资产与文案
+        # 仍保持 supporting，由 preserve/visual contract 覆盖并在 Gate C 逐项反查。
+        return (
+            "noise"
+            if category in {
+                "computed", "method", "state", "lifecycle", "event",
+                "effect", "cleanup", "handle",
+            }
+            else "supporting"
+        )
 
     if category in REQUIRED_CATEGORIES:
         # Nested foundation lifecycles/methods often look required by category but are noise.
@@ -299,6 +309,8 @@ def refine_coverage(coverage: Any, allowlist: dict) -> dict:
         and not (next_coverage.get("unexpanded_dependencies") or [])
         and not (next_coverage.get("unresolved_assets") or [])
         and next_coverage.get("call_site_review_status") != "required-missing"
+        and next_coverage.get("contract_boundary_review_status") != "required-missing"
+        and not (next_coverage.get("collection_blockers") or [])
     )
     return next_coverage
 

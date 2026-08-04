@@ -270,6 +270,11 @@ def coverage_blockers(
                 )
     if coverage.get("call_site_review_status") == "required-missing":
         failures.append("component call-site review is required but missing")
+    if coverage.get("contract_boundary_review_status") == "required-missing":
+        failures.append("component contract boundary review is required but missing")
+    for blocker in coverage.get("collection_blockers") or []:
+        kind = blocker.get("kind") if isinstance(blocker, dict) else str(blocker)
+        failures.append(f"coverage.collection_blockers contains {kind}")
     unresolved_symbols = coverage.get("unresolved_project_symbols") or []
     if unresolved_symbols and coverage.get("complete_enough_to_claim_full_context") is not True:
         if not (allow_truncated_when_delivery_ready and delivery_ready):
@@ -712,7 +717,7 @@ def evaluate(
 
     if stage in {"map", "plan", "generate"}:
         if mapping is None:
-            result["hard_failures"].append("conversion-report.json / mapping inventory is required")
+            result["hard_failures"].append("mapping inventory JSON is required")
         else:
             # Gate B is a planning gate: new targets do not have code-line or
             # compiled evidence yet. Gate C (`enforce_delivery_gates.py`) owns
@@ -729,13 +734,18 @@ def evaluate(
                 result["hard_failures"].extend(
                     component_boundary_blockers(component_inventory, mapping)
                 )
-                if component_inventory and outline_required(component_inventory):
+                analysis_kind = str((analysis.get("identity") or {}).get("kind") or "")
+                if component_inventory and outline_required(
+                    component_inventory, source_kind=analysis_kind
+                ):
                     if ui_outline is None:
                         result["hard_failures"].append(
                             "reviewed ui-outline.json is required for pages with multiple primary regions"
                         )
                     else:
-                        ui_result = validate_outline(ui_outline, component_inventory)
+                        ui_result = validate_outline(
+                            ui_outline, component_inventory, source_kind=analysis_kind
+                        )
                         result["hard_failures"].extend(
                             f"ui-outline: {item}" for item in ui_result["failures"]
                         )
@@ -802,7 +812,7 @@ def main():
     )
     parser.add_argument(
         "--mapping",
-        help="conversion-report.json or mapping inventory; required for map/generate",
+        help="Work-directory mapping inventory; required for map/generate",
     )
     parser.add_argument(
         "--interaction-contracts",

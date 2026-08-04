@@ -5,301 +5,194 @@ description: Convert a specified Kuikly Kotlin page or ComposeView under /Users/
 
 # Kuikly To Miniapp
 
-把指定 Kuikly Page 或 ComposeView 转换为可维护、可构建、证据闭环的 Taro 2
-页面或组件。除非用户明确只要脚手架，否则不得停在生成骨架。
+把指定 Kuikly `@Page` 或 `ComposeView` 转换为可维护、可构建、证据闭环的 Taro 2
+页面或组件。除非用户明确只要脚手架，否则不得停在骨架或未验证实现。
 
-## 输入与边界
+## 输入与事实源
 
-只要求 Kotlin 源文件绝对路径。可选输入：`create|compare|sync|audit`、既有目标路径、
-分包、slug、共享组件修改权限和验证深度。不要要求用户编写内部 JSON、IR 或 mapping。
+最小输入只有 Kotlin 绝对路径。可选输入为 `create|compare|sync|audit`、目标路径、分包、
+slug、共享组件修改权限和验证深度；不要要求用户编写 JSON、IR 或 mapping。
 
-默认根目录：
-
-- Kuikly：`/Users/tangli/Desktop/wgcode/kuikly`
-- Miniapp：`/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro`
+- Kuikly 根：`/Users/tangli/Desktop/wgcode/kuikly`
+- Miniapp 根：`/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro`
 - 工作区：`/tmp/kuikly-to-miniapp/<task-slug>`
 
-Kuikly 源码是业务事实源。保持状态迁移、请求、交互顺序、内容、层级、组件边界和视觉
-等价；平台差异必须分类、给出处置和证据。不要推测 API、路由、桥接结果或产品行为。
+Kuikly 源码是业务事实源。保持参数、状态、请求、交互顺序、文案、资产、组件边界、
+布局和平台副作用等价；无法等价的差异必须分类、说明影响并留下证据。禁止猜测 API、
+路由、桥接结果、复用合同或产品行为。
 
-## 分阶段阅读
+## 渐进式阅读
 
-按 `references/workflow/staged-reading.md` 读取，不要一次加载全部 reference。
+先读 [`references/workflow/staged-reading.md`](references/workflow/staged-reading.md)，只加载
+当前阶段和源码实际命中的章节。不要一次读取全部 reference，也不要因按需阅读跳过硬门禁。
 
-1. 会话开始：`toolchain-workflow.md` §1–2、`generation-gates.md`、
-   `task-orchestration.md`。
-2. 采集前：完整读取 `kuikly-framework.md`、`source-collection-rules.md`。
-3. 语义分析前：完整读取 `source-analysis-rules.md`，并审阅 collector、context、
-   AST、coverage 和 dependency graph。
-4. 映射前：读取 `miniapp-framework.md`、`mapping-rules.md`、
-   `interaction-parity.md` 和 `page-route-map.json`。
-5. 写目标代码前：完整读取 `conversion-pitfalls.md`。
-6. 校验前：读取 `delivery-validation.md`、`conversion-audit.md`。
-7. 执行或恢复流水线时：读取 `workflow/pipeline-config.md`。
+规范只维护一处：
 
-未知 API 只在 bundled references 不足时查
-`kuikly_doc/basic_reference.md` 与 `extended_reference.md`，不得仅凭名称推断。
+- 流水线分层：`workflow/toolchain-workflow.md`
+- Gate A/B/C：`workflow/generation-gates.md`
+- 状态、恢复、输入哈希和耗时：`workflow/pipeline-config.md`
+- 拆任务与单写者：`workflow/task-orchestration.md`
+- 源收集/分析：`kuikly/source-collection-rules.md`、`kuikly/source-analysis-rules.md`
+- 映射和 Taro 2 坑：`mapping/mapping-rules.md`、`mapping/conversion-pitfalls.md`
+- 交付校验与评分：`validation/delivery-validation.md`、`validation/conversion-audit.md`
 
-## 核心流程
+未知 Kuikly API 只在 bundled references 不足时查 `kuikly_doc/basic_reference.md` 与
+`extended_reference.md`，不得仅凭名称推断。
 
-### 默认一句话入口
+## 默认入口与持续恢复
 
-当用户只给出 Kotlin 路径并要求完整转换时，必须优先执行自动流水线，不再停在
-`prepare_conversion.py` 草稿：
+完整转换优先执行：
 
 ```bash
 python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/create_pipeline_config.py \
   <absolute-source.kt> --run
 ```
 
-它自动推断唯一已注册分包、锁定目标、生成配置，并由
-`conversion_supervisor.py` 监督八阶段。监督器生成 `task-graph.json`、分类失败、
-对已注册诊断运行最多三轮确定性修复，并用同一配置自动恢复。无法唯一推断分包，或
-Gate A/B 发现动态文案、资源、请求、路由、交互和自定义组件合同不足时，必须留下
-精确 blocker 和中文报告；禁止用猜测继续生成。用户明确给出目标时追加 `--target`，
-必要时追加 `--package-root` 和 `--slug`。
+脚本推断唯一已注册分包、锁定目标并由 `conversion_supervisor.py` 驱动固定八阶段。
+用户给出目标时追加 `--target`；无法唯一推断时再传 `--package-root` / `--slug`。
 
-“一句话自动转换”表示用户无需准备 IR 或中途操作，不表示用模板脚本替代业务迁移。
-流水线出现以下状态时，调用 Skill 的 Codex 必须继续处理，不能把状态直接交还用户：
+流水线暂停后继续处理，不把内部状态直接交还用户：
 
-- `gate-ab` 阻断：按 `conversion-plan.json.blockers` 审阅源码，补齐 mapping 和
-  interaction contracts，然后从 `gate-ab` 恢复。
-- `implementation=waiting-codex`：逐项消费
-  `conversion-plan.json.implementation_queue`，由 Codex 单写目标页面、Store、API
-  adapter 和组件；每批完成后同步 mapping evidence，再恢复流水线。
-- `needs-codex-repair`：读取阶段 stdout/stderr，修复目标代码或证据生成器，从最早失败
-  阶段恢复。
-
-监督器返回 `codex-repair-required` 时，不得把状态直接交还用户。读取
-`supervisor-state.json.next_action` 和失败阶段日志，修复根因后重复运行：
+- `gate-ab`：按 `conversion-plan.json.blockers` 修正 source analysis、mapping、UI outline
+  或 interaction contracts，再从 Gate A/B 恢复。
+- `implementation=waiting-codex`：逐项消费 `implementation_queue`，由单一写者完成目标代码，
+  同步 mapping evidence 后恢复。
+- `needs-codex-repair` / `codex-repair-required`：读取失败阶段和
+  `supervisor-state.json.next_action`，修复根因后执行同一配置：
 
 ```bash
 python3 scripts/conversion_supervisor.py supervise \
   --config /tmp/kuikly-to-miniapp/<slug>/pipeline-config.json
 ```
 
-直到 `complete`，或出现无法从源码/工程内消除的真实外部 blocker。
+直到 `assert_terminal_delivery.py` 接受 `complete`，或报告记录无法从源码和工程内消除的
+真实外部 blocker。确定性 generator 覆盖不足不是终止理由，应进入 implementation queue。
 
-只有 `pipeline-state.json` 通过 `assert_terminal_delivery.py`，或中文报告给出无法由
-源码/工程消除的真实外部 blocker，才允许结束本次 Skill 调用。不得因为确定性 generator
-覆盖不足而停止；这类能力必须进入 Codex implementation queue。
+## 阶段责任
 
-### 自动拆解与监督闭环
+### 1. Prepare 与 Gate A
 
-Gate A 产物存在后必须读取 `task-graph.json`。当 `should_split=true` 时，按其中
-`tasks` 启动只读规划 worker；每个 worker 只写自己的 `parallel/<task-id>/`，不得修改
-目标代码或共享 JSON。主 agent 校验并合并后重跑 Gate B。无法启动 worker 时，主 agent
-必须依次消费全部 task，不能跳过。
+`prepare_conversion.py` 生成 collector、AST/UI tree、语义分析、组件 inventory、IR 和
+mapping 草稿。默认分析只消费 `entry_reachable_source_files`；候选文件不得自动成为页面责任。
 
-多区域页面使用轻量 UI outline：监督器复用既有 AST/UI tree 和 component inventory
-生成 `ui-outline.draft.json`，并确保有限 worker 名额中包含 `ui-components`。该 worker
-只补齐一级区域的顺序、显示条件、布局摘要、主要数据源、资产、文案和目标策略，不重复
-Gate C 的逐节点视觉矩阵。主 agent 审核后合并为 `ui-outline.json`，否则 Gate B 不通过。
+- 页面默认收集 `6/3/400` 并自动扩容。
+- 组件默认收集 `3/1/40` 且不自动扩容；契约边界必须明确复核。
+- 组件先发现全部调用点，再按 Attr/Event/ref/回调/条件和 Demo 覆盖自动排序，只有两个代表
+  调用点进入完整源码上下文；其余候选仅保留索引证据。
+- `source-context.md` 超过 2 MiB，或候选文件超过 `max(12, 入口可达文件 × 4)` 时写入
+  `collection_blockers` 并阻断 Gate A，不通过静默裁剪换取通过。
+- 全项目 Kotlin 符号索引默认缓存在 `/tmp/kuikly-to-miniapp/.cache/kotlin-index/`；项目文件
+  manifest 或 collector 实现变化时自动失效。页面自动扩容必须复用同一内存索引。
+- collector 截断、依赖/资产/符号未解决、AST/UI 覆盖不足或 `analysis_blockers` 非空时，
+  Gate A 必须阻断。
 
-每次监督循环固定执行：
+具体收集与 Delivery Tier 规则只读 source references 和 `generation-gates.md` Gate A。
 
-```text
-运行/恢复流水线
-→ 生成或更新任务图
-→ 独立 validator 发现差集
-→ 标准诊断分类
-→ 已知安全 fixer
-→ 从最早失效阶段重跑
-→ 未知问题生成 Codex repair task
-→ Codex 修复并继续监督
-```
+### 2. Gate B 与任务合并
 
-只允许 argv-only、诊断签名精确匹配的确定性 fixer 自动写代码。未知业务语义、共享
-组件、API、路由和视觉决策必须由 Codex依据源码修复；禁止监督器猜测实现。
+`resolve_conversion_plan.py` 生成可执行 mapping、交互合同和 implementation queue。
+required + supporting 能力、可见 UI、交互链和 preserve 组件合同必须完整；搜索命中只能
+产生 reuse candidate，打开目标实现和调用方核对后才能确认复用。
 
-### 1. Prepare
+当 `task-graph.json.should_split=true` 时，按 `task-orchestration.md` 使用私有
+`parallel/<task-id>/` 产物，主线程校验证据并合并；目标业务代码、共享 JSON、路由和报告
+始终保持单写者。多区域页面必须先审核 `ui-outline.json`，但 outline 不替代 Gate C 的
+逐节点视觉矩阵。
 
-```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/prepare_conversion.py \
-  <absolute-source.kt> \
-  --mode <create|compare|sync|audit> \
-  --work-dir /tmp/kuikly-to-miniapp/<task-slug>
-```
+单个 ComposeView 默认先评估 `single-presentation-component-v1` 快路径。无 request、route、
+storage/cache、module、event bus 或平台副作用，且正向业务文件、公开合同、gesture family、
+入口 UI 节点和唯一 preserve 依赖均在监督器上限内时，强制主 agent 单写：不拆四个通用
+planning worker，不要求页面级 UI outline；完整 source IDs 仍由 mapping、interaction 和 Gate C
+逐项验证。复杂度禁止把 AST builtin、视觉原子和已计入 delivery 的 event/visual 重复加权。
 
-逐份阅读生成物。Collector 必须区分：
+`source_kind` 与 `target_kind` 独立：ComposeView 可交付为 component，也可使用用户明确指定的
+Demo page。快路径只改变规划方式，不得改变目标目录、路由或 build kind。
 
-- `candidate_source_files`：搜索和符号解析发现的候选。
-- `entry_reachable_source_files`：从请求入口沿确认依赖边可达的事实集。
+### 3. 实现
 
-组件 inventory 和默认语义分析只消费入口可达集。候选文件不能自动成为页面责任；
-需要全量诊断时才显式使用 `--include-all-collected`。
+Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue。不能确定的表达式、
+请求、路由或组件合同不得生成占位业务逻辑。每完成一项能力运行
+`sync_mapping_evidence.py`。
 
-### 2. Gate A：源码事实完整
+实现必须遵守按能力路由后的 `mapping-rules.md` 与 `conversion-pitfalls.md`：
 
-按 `source-collection-rules.md` 解决截断、未展开依赖、歧义符号、父类、extension、
-expect/actual、Module、Router、资源和调用点。大页必须运行：
+- 目标页面、Store、API adapter 和组件保持单一写者。
+- UI 节点、条件、文案、资产和每条视觉属性保留独立 source ID 与目标证据。
+- **单位硬约束**：目标 JS/JSX/TS/TSX/SCSS/CSS 的显式长度字面量只能使用 `px`；禁止
+  `rpx`、`rem`、`em`、`vw`、`vh`、`vmin`、`vmax`、`pt`、`pc`、`cm`、`mm`、`in`、
+  `ex`、`ch`，动态 helper 也只能输出 `px`。`%` 只用于有源码依据的比例布局；`ms/s`、
+  `deg` 和无单位 CSS 值不属于长度单位。源码值、PostCSS 编译值和视口换算必须在矩阵中分开记录。
+- 新写或实质重写文件包含中文来源说明；生命周期、业务 action、请求 settle、适配器、
+  imperative ref、复杂 render helper 和平台 workaround 说明职责、时序与约束。
 
-```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/refine_source_analysis.py \
-  --source-analysis <work-dir>/source-analysis.json \
-  --collector-analysis <work-dir>/analysis.json
-```
+### 4. Pre-delivery、Build、Runtime 与 Gate C
 
-语义分类以副作用为准：
+验证顺序和命令只以 `delivery-validation.md` 为准。默认流水线会：
 
-- 纯派生值才是 `computed`。
-- 导航只包含确认的 navigation helper。
-- storage、event、platform capability、request、method 分开记录。
-- source ID 以 `source location + owner + normalized signature` 唯一化。
-- UI 节点和每条视觉 property 都保留独立 source ID，不按属性名聚合。
+1. 对本次新增或修改的页面、组件、Demo 等全部目标根目录执行单位门禁，拒绝任意 `rpx`
+   token 和非 `px` 长度字面量，再校验 ESLint、import/export、路由、组件入口和 render scope。
+2. 反查 UI source-target 矩阵。
+3. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
+4. 校验编译 JS/JSON/WXML、递归组件图和 source-target 硬合同。
+5. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
+6. 执行 Gate C 与严格审计。
 
-`analysis_blockers` 必须清零；`unresolved` 只用于已确认的平台差异并带 disposition。
+每个确定性 validator 把命令、输入路径/哈希、输出哈希、退出码和耗时写入工作区
+`validation-evidence/`。Gate C 只复用命令实现、输入和输出均未变化的成功证据；失败证据、
+缺失产物和会原地更新 mapping 的 parity 检查不得复用。流水线分别记录 `analysis`、
+`target`、`artifacts` 输入组，只有实际失效的阶段重跑。
 
-### 3. Gate B：完整转换计划
+DevTools/真机不可用时，静态 UI 矩阵仍必须通过，interaction 保持
+`pending-runtime`，Gate C 标记 `static-only`；不得伪造 runtime pass 或未经固定样本测量的
+准确率。Build 绿色不等于语义或视觉等价。
 
-自动流水线使用 `resolve_conversion_plan.py` 从 refined analysis 生成并管理可执行
-Gate B 工作单元。手工诊断时可先生成 mapping 和交互合同草稿：
+### 5. 报告
 
-```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/draft_mapping_from_analysis.py \
-  --source-analysis <work-dir>/source-analysis.refined.json \
-  --component-inventory <work-dir>/component-inventory.json \
-  --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
-  --output <work-dir>/mapping-inventory.draft.json
+最后运行 `finalize_conversion_report.py --strict`。无论通过或阻塞，目标目录必须留下唯一
+中文 `conversion-report.md`；mapping、Gate、parity、validator 和 audit JSON 仅留工作区。
+报告必须记录覆盖数量、差异、构建/runtime/视觉证据、评分依据和交付结论。
 
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/interaction_contracts.py \
-  draft --source-analysis <work-dir>/source-analysis.refined.json \
-  --output <work-dir>/interaction-contracts.json
+## 独立组件批量轻量模式
 
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/ui_outline.py \
-  validate --outline <work-dir>/ui-outline.json \
-  --component-inventory <work-dir>/component-inventory.json
-```
+仅当用户明确把多个互不依赖组件分片时使用：
 
-Mapping 字段、层级、状态和一对一矩阵只以 `mapping-rules.md` 为准。草稿必须使用
-`pending-classification`，不得预判 direct/reuse。搜索命中只能产生 reuse candidate；
-打开实现和调用方、验证合同与副作用后才能标记 reuse。`boundary_policy=preserve`
-的组件允许用完整边界合同覆盖内部 source IDs，但不得删除这些 IDs；Gate C 仍逐项反查。
+- 主线程一次扫描目标组件规范、Demo/路由和构建基线；worker 复用批次摘要。
+- 每个组件只处理入口、公开 Attr/Event/Controller/helper、明确 Demo 和最多两个代表调用点，
+  默认 `3/1/40`；命中上限或上下文超过 2 MiB 时先收窄确认依赖边。
+- worker 只写独占组件和 Demo，不运行完整 Gate C、报告或全应用 build。
+- 合并后由主线程执行目标隔离构建、共享路由校验和批次收口；只有用户明确要求发布回归时
+  才运行全量 `build:weapp`。
 
-逐条审阅交互的 trigger → guard → ordered actions → branches → visible results →
-navigation/return。Gate I2 拒绝空 action/result、TODO/placeholder、未声明的空 guard、
-未审阅 branches 和 `source-review-required`。草稿不是通过证据。
+该模式只减少重复扫描和构建，不放松 props/events、UI、交互、组件图或报告门禁。
 
-运行 `enforce_generation_gates.py --stage generate --use-refined`。完整转换默认覆盖
-required + supporting；失败时禁止写业务代码。
-
-`conversion-plan.json` 分开记录：
-
-- `blockers`：源码或规划合同仍不完整，必须先解决；
-- `automation_blockers`：计划已知，但确定性生成器不覆盖；
-- `implementation_queue`：交给 Codex Migrator 的可执行工作单元。
-
-存在审核后的轻量 UI outline 时，`implementation_queue` 必须先按 `order` 列出
-`ui-region:*` 工作单元，使页面先形成完整模块骨架，再实现区域内部能力。
-
-不得把“生成器不支持”混成 Gate B 源码未知；也不得因为存在 implementation queue
-就把空壳代码标为完成。
-
-### 4. 实现
-
-自动流水线只在 Gate B `status=ready` 后调用 `generate_taro_from_ir.py`，生成当前
-合同可证明的 JSX、SCSS、组件状态、UI 对照矩阵和路由。请求 Store、API、复杂交互与
-组件边界只有在对应代码合成器实现后才允许 ready。生成器采用 closed-world 策略：不能确定的 Kotlin
-表达式或 preserve 组件不会写成占位实现，而是在 Gate B 阻断。
-
-先查既有手写页面、组件、API、route helper 和 store；路径或字符串命中不是语义证明。
-保持单一目标业务代码写者。每完成一项能力运行 `sync_mapping_evidence.py`。
-
-每个公开方法/extension/builder、状态能力和 preserve 组件边界都必须一对一映射并有
-非空 `target_contract`。具体 Taro 2、MobX、Swiper、DTO、资源和平台能力规则只遵循
-`mapping-rules.md` 与 `conversion-pitfalls.md`。
-
-新写或重写文件必须包含中文来源/迁移说明；生命周期、业务动作、请求 settle、适配器、
-imperative ref、复杂 render helper 和平台 workaround 必须有说明责任、时序、状态变化
-与约束的中文注释。英文空泛注释不算证据。
-
-### 5. Pre-delivery、Build 与 Runtime
-
-按顺序运行：
-
-1. `validate_maintainability_comments.py`
-2. `validate_pre_delivery.py`
-3. 完整 `build:weapp`
-4. `validate_output.sh`
-5. `validate_ui_source_target_matrix.py`
-6. `interaction_contracts.py validate`
-7. `compare_component_coverage.py`
-8. `parity_three_step_check.py --strict`
-
-Build 绿色不等于视觉或交互等价。UI 必须逐节点、逐属性双向验证；DevTools/真机不可用
-时允许完整静态矩阵作为确定性替代，但必须标记 `static-only` 与 `runtime_pending=true`，
-不得手写 runtime pass。
-
-### 6. Gate C 与报告
-
-先运行 `adversarial_gap_check.py`，再运行 `enforce_delivery_gates.py`，最后：
-
-```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/finalize_conversion_report.py \
-  --source-analysis <work-dir>/source-analysis.refined.json \
-  --mapping <work-dir>/mapping-inventory.resolved.json \
-  --source <absolute-source.kt> \
-  --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
-  --target <absolute-target-dir> \
-  --compiled-target <absolute-compiled-dir> \
-  --strict
-```
-
-无论通过或阻塞，都必须留下中文 `conversion-report.md`。报告需记录事实数量、差集、
-映射状态、构建/runtime/视觉证据、接受差异和本次流程发现的问题。
-
-## 流水线与恢复
-
-完整转换由 `conversion_supervisor.py` 监督 `run_conversion_pipeline.py` 串行执行固定
-八阶段，并用
-`assert_terminal_delivery.py` 校验终态。配置、target lock、hash 失效、暂停恢复和
-自修复协议只维护在 `references/workflow/pipeline-config.md`。
-
-已知错误可由 `self_heal_loop.py` 做最多三轮、诊断签名匹配的确定性修复；未知问题保留
-为 `codex-repair-required`，修复后从受影响的最早阶段重跑。
+单组件快路径默认不启动子 agent；确需拆分时使用 `fork_turns=none`，先读
+`planning-brief.json`，每个 worker 声明输入不超过 256 KiB，并仅按分配的 `source_id` 定点查询
+canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件被重复加载时，视为编排异常并
+停止派发。
 
 ## 硬停止条件
 
-出现任一项必须停止生成或停止交付：
+出现任一项必须停止生成或交付：
 
-- collector 截断、入口可达性不确定、项目符号/资产/依赖未解决；
-- AST/UI 覆盖不足，或候选文件污染组件 inventory；
-- required/supporting mapping 缺失、聚合或无实现证据；
-- preserve 组件无明确目标策略；
-- required 交互为空壳、占位、误分类或未审阅；
-- Gate A/B/C、严格 audit 或终态断言失败；
-- 目标未构建、产物为空、路由未注册、白屏风险未解决；
-- UI 节点/视觉约束未逐项验证，或 target 可见内容无来源；
+- collector 截断、入口可达性不确定，依赖、项目符号、资产或调用点未解决；
+- AST/UI tree、visual/copy/asset inventory 或 required/supporting mapping 覆盖不完整；
+- preserve 组件、owner/visual contract、交互链或 UI outline 仍为空壳/未审阅；
+- Gate A/B/C、严格 audit、build evidence 或终态断言失败；
+- 目标产物/路由/递归组件图为空，loading/error settle 或白屏风险未解决；
+- UI 节点/属性/条件/文案/资产无双向证据，或目标出现无来源可见内容；
+- 任一转换页面、组件、Demo 或其本次新增依赖含 `rpx` token 或非 `px` 长度字面量；
 - 缺少 `conversion-report.md`。
 
-部分交付必须有明确范围和 `partial_reason`，不得称为完整转换。不得用 `--force` 覆盖
-既有页面，除非用户明确授权且已审阅 diff。保留 miniapp worktree 中无关的用户改动。
+部分交付必须记录 `partial_reason`，不得称为完整转换。不得用 `--force` 覆盖既有页面，
+除非用户明确授权且已审阅 diff；保留 miniapp worktree 中无关改动。
 
-## 脚本索引
+## 维护
 
-- `prepare_conversion.py`：请求规范化和分析入口。
-- `create_pipeline_config.py`：仅凭 Kotlin 路径创建并可启动完整八阶段流水线。
-- `analyze_kuikly_page.py`：候选收集、入口可达图和覆盖信息。
-- `kotlin_ast_analyzer.py`：入口可达结构 AST、UI 树和组件 inventory。
-- `analyze_source_semantics.py`：语义分类、稳定 source ID 与执行边。
-- `refine_source_analysis.py`：delivery tier 和 blocker 处置。
-- `draft_mapping_from_analysis.py`：逐项 mapping 草稿与 reuse 候选。
-- `interaction_contracts.py`：交互草稿、I1–I4 和 runtime 验证。
-- `ui_outline.py`：多区域页面的一级模块草稿与 Gate B 轻量校验。
-- `enforce_generation_gates.py`：Gate A/B。
-- `resolve_conversion_plan.py`：解析 mapping/交互草稿并生成可执行 Gate B 计划或 blocker。
-- `generate_taro_from_ir.py`：从已批准计划保守生成其支持范围内的 Taro 源码、UI 矩阵和路由。
-- `sync_mapping_evidence.py`：实现证据回填。
-- `validate_pre_delivery.py`、`validate_output.sh`：源码和编译产物校验。
-- `fix_taro2_render_scope.py`：自动修复 render helper 中可安全提升的实例成员读取。
-- `enforce_delivery_gates.py`：Gate C。
-- `run_conversion_pipeline.py`：执行与恢复。
-- `conversion_supervisor.py`：生成任务图、分类问题、执行已知修复并持续恢复。
-- `finalize_conversion_report.py`：严格审计和中文报告。
+主入口脚本为 `create_pipeline_config.py`、`prepare_conversion.py`、
+`conversion_supervisor.py`、`run_conversion_pipeline.py` 和
+`finalize_conversion_report.py`；其余脚本由阶段配置调用，不在这里重复维护完整索引。
 
-## 文档维护
-
-改变 Skill 行为、路径、reference、脚本或输出时，同步检查并更新
-`/Users/tangli/Desktop/wgcode/.codex/README.md`。详细规则只维护在其 canonical
-reference：映射在 `mapping-rules.md`，Taro 2 坑在 `conversion-pitfalls.md`，
-pipeline 配置在 `pipeline-config.md`，门禁定义在 `generation-gates.md`。
+改变行为、路径、reference、脚本、产物或完成标准时同步
+`/Users/tangli/Desktop/wgcode/.codex/README.md`。修改 Collector、Analyzer、mapping 或门禁时，
+按 `source-collection-rules.md` 的 page/component、正向解析和负向排除矩阵运行回归；不得只修
+当前样例而破坏合法 Kotlin 解析路径。

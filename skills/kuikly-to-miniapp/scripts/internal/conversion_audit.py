@@ -262,7 +262,14 @@ def validate_source_analysis_quality(analysis):
     if not source_kind:
         source_kind = str(identity.get("kind") or "").lower()
     if source_kind == "component":
-        if not analysis.get("params"):
+        # ComposeAttr fields are mutable inside Kuikly components, so the
+        # analyzer stores them in state while they remain the public Attr API.
+        attr_fields = [
+            item for item in (analysis.get("state") or [])
+            if isinstance(item, dict)
+            and str(item.get("owner") or "").endswith("Attr")
+        ]
+        if not analysis.get("params") and not attr_fields:
             failures.append("component source analysis has no per-field params/Attr inventory")
         if not analysis.get("events"):
             failures.append("component source analysis has no event inventory")
@@ -822,7 +829,7 @@ def markdown_blocked_report(source_value, failures):
         "",
         "1. 回到 Source Collector，补齐依赖图、调用点审阅、未展开依赖和资源解析。",
         "2. 回到 Analyzer，重新生成或人工修订最终 `source-analysis.json`，确保未知语义进入 `analysis_blockers` 并被解决；`unresolved` 只保留已确认的 Taro 差异/人工决策项，且必须有 disposition。",
-        "3. 补全 `conversion-report.json.mapping_inventory`，逐项覆盖 Kuikly 源能力；无法等价实现的能力使用 `manual`、`degraded`、`unsupported` 或 `accepted-difference` 记录差异和人工决策，再重新执行 `finalize_conversion_report.py --strict`。",
+        "3. 补全工作区 `mapping-inventory.resolved.json`，逐项覆盖 Kuikly 源能力；无法等价实现的能力使用 `manual`、`degraded`、`unsupported` 或 `accepted-difference` 记录差异和人工决策，再重新执行 `finalize_conversion_report.py --strict`。",
         "",
         "说明：工程构建或 WXML 校验通过，只能证明小程序代码形态正确；源分析不干净时，不能判断小程序是否完整实现 Kuikly 已有能力。",
         "",
@@ -831,7 +838,7 @@ def markdown_blocked_report(source_value, failures):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Update conversion-report.json and generate Chinese conversion-report.md.")
+    parser = argparse.ArgumentParser(description="Audit work-directory mapping evidence and generate Chinese conversion-report.md.")
     parser.add_argument("--source-analysis", required=True, help="Final source analysis or final IR JSON")
     parser.add_argument("--mapping", required=True, help="Final mapping inventory or conversion-report JSON")
     parser.add_argument("--source", help="Kuikly source path; defaults to the analysis identity")
@@ -923,7 +930,7 @@ def main():
     output_md.write_text(markdown_report(source_inventory, counts, results, accuracy), encoding="utf-8")
 
     result = {
-        "json_report": str(mapping_path),
+        "mapping_evidence": str(mapping_path),
         "markdown_report": str(output_md),
         "counts": counts,
         "summary": {

@@ -53,9 +53,15 @@ ROUTE_HASH_CONST_RE = re.compile(
 )
 MODULE_RE = re.compile(r"\b(?P<call>acquireModule|getModule)<\s*(?P<module>[A-Za-z0-9_]+)\s*>")
 EVENT_BUS_RE = re.compile(r"\b(?P<call>addNotify|postNotify|wgEvent\(\)\.(?:on|emit|off))\s*\(\s*(?P<event>\"[^\"]+\"|[A-Za-z0-9_.]+)?")
-UI_START_RE = re.compile(r"^\s*(?P<name>[A-Z][A-Za-z0-9_]+)\s*(?:\([^{}]*\))?\s*\{")
+UI_START_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
+    r"(?P<name>[A-Z][A-Za-z0-9_]+)\s*(?:\([^{}]*\))?\s*\{"
+)
 DIRECTIVE_RE = re.compile(r"\b(?P<name>vif|velseif|velse|vbind|vfor|vforIndex|vforLazy|renderList|renderLazyList)\s*(?:\((?P<args>[^)]*)\))?")
-EVENT_HANDLER_RE = re.compile(r"\b(?P<name>on[A-Z][A-Za-z0-9_]*|click|doubleClick|longPress|pan|touchDown|touchMove|touchUp|refresh|loadMore)\s*\{")
+EVENT_HANDLER_RE = re.compile(
+    r"\b(?P<name>on[A-Z][A-Za-z0-9_]*|click|doubleClick|longPress|pan|"
+    r"touchDown|touchMove|touchUp|touchCancel|refresh|loadMore)\s*\{"
+)
 LIFECYCLES = {
     "created", "body", "pageDidAppear", "pageDidDisappear", "pageWillDestroy",
     "onReceivePagerEvent", "createExternalModules", "viewWillLoad", "viewDidLoad",
@@ -225,6 +231,21 @@ def relevant_source_paths(analysis, include_all_collected=False):
         return {item["path"] for item in analysis.get("source_files", [])}
     reachable_items = analysis.get("entry_reachable_source_files") or []
     if reachable_items:
+        if analysis.get("source_kind") == "component":
+            # 代表调用方只用于证明 Attr/Event/ref/挂载合同。Collector 会把它们放进
+            # source-context 和 mounting_paths，但调用方自己的状态、路由与生命周期
+            # 不能变成被转换组件的业务责任。
+            reachable_items = [
+                item
+                for item in reachable_items
+                if item.get("category") != "call-site"
+                and item.get("depth") != "reverse"
+                and not any(
+                    edge.get("relation") == "called-by"
+                    for edge in item.get("reachability_path") or []
+                    if isinstance(edge, dict)
+                )
+            ]
         return {item["path"] for item in reachable_items}
     source_path = analysis.get("source_path")
     graph = analysis.get("dependency_graph", {})
@@ -253,8 +274,6 @@ def relevant_source_paths(analysis, include_all_collected=False):
             continue
         seen.add(current)
         stack.extend(path for path in adjacency.get(current, []) if path not in seen)
-    if analysis.get("source_kind") == "component":
-        seen.update(reverse_call_sites)
     return seen or {item["path"] for item in analysis.get("source_files", [])}
 
 

@@ -1,4 +1,4 @@
 interface:
   display_name: "Kuikly To Miniapp"
   short_description: "Convert Kuikly to Taro with supervised repair"
-  default_prompt: "Use $kuikly-to-miniapp to convert this Kuikly page or component through the supervised task graph, automatic diagnostics and repair loop, strict parity gates, build/runtime validation, and Chinese acceptance report."
+  default_prompt: "Use $kuikly-to-miniapp to convert this Kuikly page or component. Apply the single-agent component fast path when eligible, keep source_kind separate from target_kind, use compact source_id slices instead of full-context worker forks, enforce px-only explicit length literals across every converted page/component/demo, then complete strict parity gates, targeted build/runtime validation, and the Chinese acceptance report."

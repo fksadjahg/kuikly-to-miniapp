@@ -259,6 +259,8 @@ def write_summary(path, request, analysis, ir_path, source_analysis_path=None, s
         f"- Unresolved assets: `{coverage.get('unresolved_assets', [])}`",
         f"- Component call-site review required: `{coverage.get('requires_call_site_review')}`",
         f"- Call-site review status: `{coverage.get('call_site_review_status')}`",
+        f"- Contract boundary review status: `{coverage.get('contract_boundary_review_status')}`",
+        f"- Contract boundary leaves: `{coverage.get('contract_boundary_leaves', [])}`",
         f"- Dependency graph nodes/edges: `{len(analysis.get('dependency_graph', {}).get('nodes', []))}` / `{len(analysis.get('dependency_graph', {}).get('edges', []))}`",
         f"- Source analysis: `{source_analysis_path or 'not generated'}`",
         f"- Source analysis status: `{source_analysis.get('analysis_status', 'unknown')}`",
@@ -284,21 +286,27 @@ def main():
     parser.add_argument("--package-root", help="Desired miniapp subpackage, such as package-list")
     parser.add_argument("--slug", help="Desired target page/component slug")
     parser.add_argument("--work-dir", help="Artifact directory; defaults to /tmp/kuikly-to-miniapp/<slug>")
-    parser.add_argument("--max-depth", type=int, default=6)
-    parser.add_argument("--max-external-depth", type=int, default=3)
-    parser.add_argument("--max-files", type=int, default=400)
+    parser.add_argument("--max-depth", type=int, default=None)
+    parser.add_argument("--max-external-depth", type=int, default=None)
+    parser.add_argument("--max-files", type=int, default=None)
+    parser.add_argument("--index-cache", help="Optional shared Kotlin symbol index cache")
     parser.add_argument(
         "--auto-escalate",
         dest="auto_escalate",
         action="store_true",
-        default=True,
-        help="Raise collection limits along the completeness ladder when truncated (default)",
+        default=None,
+        help="Raise limits when truncated (page default; component opt-in)",
     )
     parser.add_argument(
         "--no-auto-escalate",
         dest="auto_escalate",
         action="store_false",
         help="Disable automatic collection limit escalation",
+    )
+    parser.add_argument(
+        "--accept-contract-boundaries",
+        action="store_true",
+        help="Accept component contract leaves after manually reviewing every listed leaf",
     )
     args = parser.parse_args()
 
@@ -320,6 +328,16 @@ def main():
         raise SystemExit("Cannot auto-detect @Page/ComposeView identity; review the declaration and pass --source-kind.")
     if args.source_kind != "auto" and detected_kind and args.source_kind != detected_kind:
         raise SystemExit(f"--source-kind={args.source_kind} conflicts with detected kind {detected_kind}")
+
+    default_limits = (
+        {"max_depth": 3, "max_external_depth": 1, "max_files": 40}
+        if source_kind == "component"
+        else {"max_depth": 6, "max_external_depth": 3, "max_files": 400}
+    )
+    max_depth = args.max_depth if args.max_depth is not None else default_limits["max_depth"]
+    max_external_depth = args.max_external_depth if args.max_external_depth is not None else default_limits["max_external_depth"]
+    max_files = args.max_files if args.max_files is not None else default_limits["max_files"]
+    auto_escalate = args.auto_escalate if args.auto_escalate is not None else source_kind == "page"
 
     slug = args.slug or to_slug(source.stem.removesuffix("Page").removesuffix("View"))
     work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else Path("/tmp/kuikly-to-miniapp") / slug
@@ -344,6 +362,14 @@ def main():
             "allow_shared_component_changes": False,
             "register_route_after_target_approval": True,
         },
+        "collector": {
+            "max_depth": max_depth,
+            "max_external_depth": max_external_depth,
+            "max_files": max_files,
+            "auto_escalate": auto_escalate,
+            "contract_boundaries_accepted": bool(args.accept_contract_boundaries),
+            "index_cache": args.index_cache,
+        },
     }
     write_json(work_dir / "conversion-request.json", request)
 
@@ -363,14 +389,20 @@ def main():
         "--context-output",
         str(context_path),
         "--max-depth",
-        str(args.max_depth),
+        str(max_depth),
         "--max-external-depth",
-        str(args.max_external_depth),
+        str(max_external_depth),
         "--max-files",
-        str(args.max_files),
+        str(max_files),
     ]
-    if not args.auto_escalate:
+    if auto_escalate:
+        command.append("--auto-escalate")
+    else:
         command.append("--no-auto-escalate")
+    if args.accept_contract_boundaries:
+        command.append("--accept-contract-boundaries")
+    if args.index_cache:
+        command.extend(["--index-cache", str(Path(args.index_cache).expanduser().resolve())])
     subprocess.run(command, check=True)
     analysis = read_json(analysis_path)
 

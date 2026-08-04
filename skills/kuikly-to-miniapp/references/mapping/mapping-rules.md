@@ -139,7 +139,7 @@ property 和 source location 粒度；禁止按 `height`、`color` 等属性名�
 → 微信小程序原生能力
 ```
 
-官方当前文档可能包含 Taro 3/4、React Hooks、Vue 或新版 API；这些内容只能帮助理解能力类别，不得直接覆盖 Taro 2.1.6 的代码形态。若官方文档、Taro 2 文档和本项目事实冲突，以“能在当前项目完整 build、编译 WXML 正确、DevTools/真机可运行”为最终准绳，并在 mapping 的 `differences` 中记录冲突来源。
+官方当前文档可能包含 Taro 3/4、React Hooks、Vue 或新版 API；这些内容只能帮助理解能力类别，不得直接覆盖 Taro 2.1.6 的代码形态。若官方文档、Taro 2 文档和本项目事实冲突，以“目标依赖闭包能在当前项目隔离 build、编译 WXML 正确、DevTools/真机可运行”为最终准绳，并在 mapping 的 `differences` 中记录冲突来源。
 
 `reuse` 判定必须同时满足项目契约和官方 Taro 合规性：一个组件即便业务相似，如果它依赖特殊父级、全局 Store、分包资源或未验证的基础库字段，也只能是 `project-adapter` 或 `pending`，不能直接标记 `reuse`。
 
@@ -281,6 +281,7 @@ Kuikly 的 `IconUnicodeManager.getIcon(key)`、直接 `"\\uXXXX"` 和经 Attr/Be
 - 图片 URI 与 iconfont 标识必须分支处理；不能用 `contains("http")` 之外的默认文本透传替代 icon 映射。
 - 每个可达图标在 mapping inventory 中独立记录源 key/码位、目标 class/资源和 DevTools 视觉验证，不能仅以构建成功判定完成。
 - 图标对照表属于转换分析/映射知识和 `mapping_inventory` 证据，不应把某次页面或 demo 命中的少量 `key/codepoint → class` 表硬编码进通用业务组件。静态图标应由生成器直接产出已核对的目标 class；必须保持 Kuikly 动态 glyph 契约的复用组件，只做通用 `\\uXXXX → glyph` 归一化，并使用已核对一致的目标字体。
+- `WGFont.iconFont(size, key)` / `Icon.iconSize` 的 `size` 是字体度量，不能因为底层类型同为 Float 就复用盒模型换算。目标单位由渲染通道决定：本项目动态 inline 字体使用逻辑 `px`，SCSS 则经 PostCSS `pxtransform`；mapping 必须记录换算前后的等价值并核对编译 WXSS，禁止混用或重复翻倍。
 
 #### 事实源
 
@@ -401,7 +402,7 @@ ActionSheet 当前使用的 `sandian/U+E65E`、`fenxiang/U+E663`、`fuzhi/U+E6E8
 
 ### 6.6 WG 基础组件库
 
-WG 组件不是按名称直接替换。先读取其 Attr、Event、BaseVisuals 入口和调用点，再搜索当前小程序的同业务组件。下表给出默认候选，最终目标必须在 `conversion-report.json` 中落到具体文件或 API。
+WG 组件不是按名称直接替换。先读取其 Attr、Event、BaseVisuals 入口和调用点，再搜索当前小程序的同业务组件。下表给出默认候选，最终目标必须在工作区 mapping inventory 中落到具体文件或 API。
 
 | 分类 | Kuikly WG 组件 | Taro/小程序默认候选 | 等级 |
 |---|---|---|---|
@@ -523,6 +524,26 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 5. 文本字号、行高、字重、截断和基线；
 6. 图标/图片资产、尺寸、颜色和缩放；
 7. 测量后补偿、绝对定位、safe area 和响应式分支。
+
+单位必须按**属性语义和落点**分类，禁止“一种 converter 处理所有 Float”：
+
+| 源属性 | JSX 动态 style | SCSS（designWidth=750 且 pxtransform 开启） |
+|---|---|---|
+| `fontSize` / `WGFont.iconFont` / icon glyph size | 源数值 `px` | 写经 750 设计宽换算的设计值，并检查编译后 WXSS |
+| width/height/padding/margin/radius/image box | 源数值 `px`，不乘 2 | 通常 `source * 2 + px`，编译产物由项目 PostCSS 决定 |
+| 已经是 target 设计值的 preset | 原值 `px` | 禁止再次乘 2 |
+
+视觉矩阵的精确数值行必须声明渲染通道与源语义：`render_channel` 取
+`scss-postcss` 或 `jsx-inline`，`source_semantic` 取 `geometry`、`font-metric` 或
+经批准的 target 设计值语义。`jsx-inline` 还必须提供可在目标源码中定位的
+`target_expression`。门禁要求 JSX inline 字体和几何都保持源数值 `px`，并扫描本次全部
+页面、组件、Demo 和新增依赖：拒绝任意 `rpx` token，以及
+`rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch` 长度字面量。`%` 仅表达有源码依据的比例，
+不能用来逃避固定像素合同；不能再仅凭 `fontSize`/`width` 的数字类型猜测单位。
+
+跨组件边界时，布局责任必须落在实际参与父布局的节点上；不能假设子组件内部根节点样式
+会自动约束父框架中的组件宿主。源端若依赖测量、自然宽度或补偿，目标必须保留同等责任，
+不能改成与源码无关的固定估算。该规则适用于所有复合组件，不绑定某种导航或栏位结构。
 
 源端存在明确常量或表达式时，目标端数值或布局责任不同必须写明单位换算依据、平台限制或产品接受证据。没有依据的 `36 -> 32`、`radius 6 -> 16`、父级 `alignItems(CENTER)` 改成子元素 margin 等变化属于 `partial`/`contract-mismatch`，不能以“需视觉回归”掩盖。截图用于发现隐式字体度量和平台渲染差异，不替代可从源码静态证明的几何一致性检查。
 
@@ -959,7 +980,7 @@ ViewModel/Model/Helper/Repository 可使用 owner contract，最少声明
 12. 每个使用的 JSX `render*` helper 在编译 WXML 中同时存在模板声明与调用，不存在运行时空白区域。
 13. 已在 DevTools 或可用小程序运行环境打开真实 route，确认页面根节点挂载、首屏至少一个预期 UI 分支可见、控制台无未捕获异常或 `_createData` 自由变量。
 14. 首屏请求的成功、业务失败、网络失败、鉴权和超时均能离开 loading；无法执行 runtime/no-white-screen 验证时状态必须是 pending，不能标记完整迁移。
-15. 已按 `references/validation/conversion-audit.md` 更新唯一机器报告 `conversion-report.json` 并生成同目录中文 `conversion-report.md`；报告包含能力数量、差异、构建/WXML检查、功能/视觉准确度、低于80分或待验证原因和交付门禁；未实现、部分实现、未接受契约差异、失败检查及关键待验证项均已清零。
+15. 已按 `references/validation/conversion-audit.md` 更新工作区机器证据并在目标目录生成唯一中文 `conversion-report.md`；报告包含能力数量、差异、构建/WXML检查、功能/视觉准确度、低于80分或待验证原因和交付门禁；未实现、部分实现、未接受契约差异、失败检查及关键待验证项均已清零。
 16. 官方 Taro 规范合规检查通过：无浏览器 DOM/BOM、无 Taro 3/4 API、无裸网络/裸路由误用、无动态组件名、无 render 副作用，事件和表单值读取符合小程序模型。
 17. 维护性注释门禁通过：文件级来源说明存在，生命周期、业务 action、请求收口、事件时序、adapter/normalizer、imperative ref、复杂 render helper 和平台兼容代码均有职责或约束注释；不存在只复述语法的噪声注释。
 18. **视觉保真 §7.4**：`asset_inventory` 中每个 pageAssets/CDN/iconfont/pag 均有非 Text 降级目标（或书面 degraded）；**CDN 目标为 URL 且未落盘，仅本地源可 copy-local**；`copy_matrix` 每支含默认态已实现；目标无未接受的 `extra-ui`（如无源「没有更多了」）。

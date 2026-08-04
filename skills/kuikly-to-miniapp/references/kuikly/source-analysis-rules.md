@@ -1,5 +1,15 @@
 # Kuikly Source Analysis Rules
 
+## 章节路由
+
+- 核心模型与交付分级：§1–2；最终 blocker/output/gate：§15–17（始终读取）。
+- identity、参数、状态、生命周期和 action：§3–8。
+- 请求、UI/视觉/资产/文案和列表：§9–11。
+- 事件、路由、Module、平台能力、资源与清理：§12–14。
+
+按 [`../workflow/staged-reading.md`](../workflow/staged-reading.md) 根据 collector inventory
+选择中间章节；按需阅读只减少无关上下文，不改变 §15–17 的完成门禁。
+
 本文规定如何在源码收集完成后，从 Kuikly 完整源码上下文和依赖图中提取可审计的源端业务模型。规则来自 `references/kuikly/kuikly-framework.md` 的运行语义、真实 Page/ComposeView/ViewModel 分析以及历史上常见的遗漏类型。
 
 分析阶段只描述 Kuikly 源端事实，不决定 Taro、MobX、组件路径或降级方案。无法从证据确认的源端事实必须进入 `analysis_blockers` 并继续查证，不得用名称猜测。`unresolved` 不再表示“我没分析明白”；它只保留给后续映射/审计中“Kuikly 源能力已确认，但 Taro/小程序不能直接等价实现或需要人工决策”的差异项。
@@ -486,7 +496,7 @@ request response array
 - Taro/小程序侧不能直接等价实现，或需要业务/测试/产品人工决定是否接受；
 - 已分类为 `manual`、`degraded`、`unsupported` 或 `accepted-difference`；
 - 写明 `disposition`、`manual_decision`、`accepted_reason` 或后续处理人/处理状态；
-- 同步进入 `conversion-report.json.mapping_inventory.differences` 和中文 `conversion-report.md`。
+- 同步进入工作区 `mapping-inventory.resolved.json` 的 differences，并渲染到中文 `conversion-report.md`。
 
 这类 `unresolved` 是差异管理项，不等于转换不准确。它不应被计为 `missing` 或未接受的 `contract-mismatch`；但如果缺少人工处置说明，仍会阻塞最终交付。
 
