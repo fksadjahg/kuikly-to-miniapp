@@ -64,6 +64,10 @@ python3 scripts/enforce_generation_gates.py \
 
 ### Gate B — 映射或交互合同未覆盖完整交付范围，不准生成
 
+Gate B 失败时必须生成 `unresolved-decisions.json`，只列未完成规划任务、阻断 mapping、
+未审阅 interaction 和 Gate B hard failure。修复任务只读取该增量并按 source ID 定点查询；
+不得重新把完整 canonical JSON 注入上下文。增量为空才能进入实现。
+
 ```bash
 python3 scripts/draft_mapping_from_analysis.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
@@ -240,6 +244,11 @@ python3 scripts/finalize_conversion_report.py \
 流水线阶段用 `analysis`、`target`、`artifacts` 三类输入组分别计算 hash，并记录
 `invalidated_groups`。某上游命令重跑但 canonical 输出字节未变化时，依赖这些输出的下游成功
 阶段可以继续复用；任一真实输入变化时从最早受影响阶段重跑。
+
+Gate C 同时写出 `validation-manifest.json`，仅汇总 build 与各 validator 的 pass/fail、
+executed/reused、input/output/command hash 和耗时；Agent 默认先读 manifest，不读取所有证据。
+resolved interaction contract 集为空时 runtime 执行器记录 `not-applicable`，但 strict parity
+仍校验 UI、interaction、component 三个结构和已有证据，不提供调用方跳过维度的开关。
 
 ## 2. 接入点
 

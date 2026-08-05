@@ -66,6 +66,7 @@ def main():
     rows = []
     gaps = []
     for node in flatten_nodes(analysis.get("view_tree")):
+        # Structural analyzer nodes use source_id; semantic-only trees may use id.
         identifier = str(node.get("id"))
         preserved = existing.get(identifier, {})
         row = {
@@ -117,7 +118,7 @@ def main():
                 "target_value", evidence.get("target_value", "")
             ),
             "conversion": preserved.get(
-                "conversion", evidence.get("conversion", "scaled")
+                "conversion", evidence.get("conversion", "identity")
             ),
             "rationale": preserved.get(
                 "rationale", evidence.get("rationale", "")

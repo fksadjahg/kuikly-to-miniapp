@@ -4,6 +4,10 @@
 Only deterministic ``this.<owner>.<identifier>`` reads are rewritten. Bare owner
 uses, computed properties, write targets, and other Taro 2 render footguns remain
 validator failures for Codex repair.
+
+JSX-returning ``build*`` helpers are discovered too, but their owner reads are not
+considered automatically repairable: Taro 2 promotes them to ``renderBuild*`` and
+requires values to be passed from the main render method.
 """
 
 from __future__ import annotations
@@ -153,7 +157,9 @@ def fix_file(path: Path) -> bool:
     changed = False
     # Reverse order keeps earlier method offsets stable.
     methods = list(validator.iter_render_methods(text))
-    for _name, opening, closing, _body in reversed(methods):
+    for name, opening, closing, _body in reversed(methods):
+        if name.startswith("build"):
+            continue
         text, method_changed = rewrite_method(text, opening, closing)
         changed = changed or method_changed
     if changed:

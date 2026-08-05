@@ -16,6 +16,7 @@ SOURCE_SUFFIXES = (".js", ".jsx", ".ts", ".tsx")
 PIXEL_SOURCE_SUFFIXES = (*SOURCE_SUFFIXES, ".scss", ".css")
 RESOLVE_SUFFIXES = ("", ".js", ".jsx", ".ts", ".tsx", ".json", ".scss", ".css")
 RPX_TOKEN_RE = re.compile(r"rpx\b", re.I)
+INVALID_PX_CASE_TOKEN_RE = re.compile(r"(?<![A-Za-z])(?!PX\b)[Pp][Xx]\b")
 NON_PX_LENGTH_LITERAL_RE = re.compile(
     r"(?<![\w.-])-?(?:\d+(?:\.\d+)?|\.\d+)\s*"
     r"(?P<unit>rem|em|vw|vh|vmin|vmax|pt|pc|cm|mm|in|ex|ch)\b",
@@ -128,7 +129,7 @@ def collect_sources(root: Path, targets: list[Path], errors: list[str]) -> list[
 
 
 def validate_px_only(root: Path, targets: list[Path], errors: list[str]) -> None:
-    """转换目标的显式长度只允许 px；比例、时间和角度不属于此长度字面量门禁。"""
+    """转换目标的显式长度只允许大写 PX；比例、时间和角度不属于此门禁。"""
     files: set[Path] = set()
     for target_arg in targets:
         target = absolute(root, target_arg)
@@ -148,13 +149,20 @@ def validate_px_only(root: Path, targets: list[Path], errors: list[str]) -> None
         for match in RPX_TOKEN_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(
-                f"Forbidden non-px geometry token in {path}:{line}: {match.group(0)!r}; use px"
+                f"Forbidden geometry token in {path}:{line}: {match.group(0)!r}; use uppercase PX"
+            )
+        for match in INVALID_PX_CASE_TOKEN_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"Forbidden lowercase px or mixed-case pixel token in "
+                f"{path}:{line}: {match.group(0)!r}; "
+                "use uppercase PX so Taro 2 pxtransform does not rewrite it to rpx"
             )
         for match in NON_PX_LENGTH_LITERAL_RE.finditer(text):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(
-                f"Forbidden non-px length literal in {path}:{line}: "
-                f"{match.group(0)!r}; use an equivalent px value"
+                f"Forbidden non-PX length literal in {path}:{line}: "
+                f"{match.group(0)!r}; use an equivalent uppercase PX value"
             )
 
 
@@ -170,6 +178,24 @@ def validate_maintainability_comments(files: list[Path], errors: list[str]) -> N
     if result.returncode == 0:
         return
     output = result.stderr.strip() or result.stdout.strip() or "maintainability comment validation failed"
+    for line in output.splitlines():
+        cleaned = line.strip()
+        if cleaned:
+            errors.append(cleaned.removeprefix("ERROR: ").strip())
+
+
+def validate_taro2_source_preflight(files: list[Path], errors: list[str]) -> None:
+    if not files:
+        return
+    validator = Path(__file__).with_name("validate_taro2_source.py")
+    result = subprocess.run(
+        [sys.executable, str(validator), *(str(path) for path in files)],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return
+    output = result.stderr.strip() or result.stdout.strip() or "Taro 2 source preflight failed"
     for line in output.splitlines():
         cleaned = line.strip()
         if cleaned:
@@ -467,6 +493,7 @@ def main() -> int:
     files = collect_sources(root, targets, errors)
     validate_px_only(root, targets, errors)
     validate_maintainability_comments(files, errors)
+    validate_taro2_source_preflight(files, errors)
     eslint_result = validate_eslint(root, files, errors, apply_fixes=not args.no_eslint_fix)
     # ESLint may rewrite source, so all syntax and contract evidence must use final bytes.
     metadata = babel_scan(root, files, errors)

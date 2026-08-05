@@ -122,6 +122,12 @@ render() {
 
 仅在 helper 顶部解构、回调里再用局部变量，有时仍会被静态分析误报；参数传入可彻底消掉该提示。
 
+返回 JSX 的 `buildHeader/buildItem` 也不能绕开这条规则：Taro 2 会把它们内部提升为
+`renderBuildHeader/renderBuildItem`。已在 helper 顶部写 `const {...} = this.props` 仍可能输出同一
+告警；正确方式是主 `render()` 解构并把纯数据参数传入 build helper，事件继续绑定稳定类方法。
+`validate_taro2_render_scope.py` 必须扫描 `render*` 与 `build*`，`targeted_taro_build.py` 必须把
+“请先把 this.props 解构出来”告警升级为失败，即使 Taro 进程退出码为 0。
+
 Do not replace it with `const store = this.pageStore` and then bind `store.loading`, `store.items`, or other Store members in JSX. Taro 2 can emit the whole Store as one WXML data field. Because its object reference stays stable, a later MobX update can rerun the Reaction without sending changed nested values through `setData`; WXML then keeps the initial value, commonly leaving a list page on its loading skeleton forever. Destructure observable/computed values so the compiler emits independent primitives and arrays. Destructure action functions too when a JSX callback needs them.
 
 Do not declare JSX `ref` callbacks inside nested `renderFoo` helpers, especially inside list loops. Taro 2 can hoist the ref registration into the page `_createData` method while leaving helper parameters such as `item`, `index`, or `prefix` behind as undeclared identifiers. Move the ref to the main `render`, isolate the row as a child component, replace it with `Taro.createSelectorQuery`, or remove it when unused.
@@ -577,8 +583,8 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：通常无编译错误；`designWidth: 750`、`56dp -> 56px`、整体缩小、字体过小、列表密度翻倍。
 - 共性根因：Kuikly 数值被错误套用 750 设计稿倍率，而 JSX inline style 不经过 SCSS PostCSS；源端 `40` 被写成 `80rpx` 后会产生错误尺寸。SCSS 和 JSX 是不同渲染通道，不能共享同一个倍率 helper。
 - 错误过程：所有 Float 都走 `toRpx`，或 JSX 几何先乘 2 → build/WXML 通过 → 未检查最终实际像素 → 把工程绿色误当视觉通过。
-- 正确过程：转换目标源码的显式长度单位统一写 `px`，禁止手写 `rpx/rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`；JSX inline 的字体、iconfont、宽高、间距和圆角全部保持 Kuikly 源数值 `px`。`%` 仅用于有源码依据的比例布局。SCSS 仍按项目 pxtransform 契约记录源码值与编译值，不能把其换算规则带进 JSX。
-- 可自动校验：`ui-source-target-matrix` 为每条视觉值记录源语义和目标渲染通道；JSX inline 必须满足“源数值不变 + px”，`validate_pre_delivery.py` 对本次全部目标根目录拒绝任意 `rpx` token 和非 `px` 长度字面量。Gate C 继续强制 `ui-static-matrix.json` 和 `parity_three_step_check.py --strict`。
+- 正确过程：转换目标源码的显式固定长度统一写大写 `PX`，禁止小写 `px` 以及 `rpx/rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`；SCSS 与 JSX inline 的字体、iconfont、宽高、间距和圆角全部保持 Kuikly 源数值，不乘 2。大写 `PX` 绕过 Taro 2 pxtransform，`%` 仅用于有源码依据的比例布局。
+- 可自动校验：`ui-source-target-matrix` 为每条视觉值记录源语义和目标渲染通道；SCSS 与 JSX inline 必须满足“源数值不变 + 大写 PX”，`validate_pre_delivery.py` 对本次全部目标根目录拒绝任意 `rpx`、小写 `px` token 和非 `PX` 长度字面量。Gate C 继续强制 `ui-static-matrix.json` 和 `parity_three_step_check.py --strict`。
 - 人工验证：同账号、同数据、同视口并排截图，至少量取导航高、搜索高、入口行高、列表行高、头像直径和主字号。
 - 关联专章/脚本：`references/kuikly/kuikly-framework.md`、`references/miniapp/miniapp-framework.md`、`scripts/enforce_delivery_gates.py`、`scripts/parity_three_step_check.py`。
 
@@ -596,14 +602,14 @@ handleHeaderEntranceTap = (e) => {
 
 ## 28. 截图被当成唯一 UI 证据，DevTools 不可用时只能跳过或卡死
 
-- 现象：有截图时只凭“看起来接近”通过；无截图/DevTools 不可用时，要么永久 `pending-runtime`，要么用“静态 review 通过”一句话绕过。节点遗漏、条件漏支和 `56dp -> 56px` 仍无法确定性发现。
+- 现象：有截图时只凭“看起来接近”通过；无截图/DevTools 不可用时，要么永久 `pending-runtime`，要么用“静态 review 通过”一句话绕过。节点遗漏、条件漏支和 `56dp -> 56PX` 仍无法确定性发现。
 - 流水线断点：UI analysis | mapping 证据结构 | Gate C。
 - 报错/日志关键词：`screenshot required`、`prose-only static review`、`ui-static-matrix passed` 但没有 selector/property/value。
 - 共性根因：旧矩阵只检查 mapping 状态和任意 evidence，不读取目标 JSX/SCSS；旧 parity 又把截图 marker 当唯一可信 UI 证据。两边都没有建立源节点/属性到目标源码声明的可执行合同。
 - 错误过程：build 通过 → evidence 写“SCSS reviewed”或等待截图 → 没有逐节点反查 → 宣称完成或无法继续。
 - 正确过程：Analyzer 为每个 UI 节点记录父子、调用点 attr、条件、内容输入，并将每个视觉属性拆成独立约束；`validate_ui_static_matrix.py` 自动生成矩阵草稿；代理补目标定位；`validate_ui_source_target_matrix.py` 从真实 JSX/SCSS 反查，并按 `designWidth/referenceViewport` 校验固定尺寸，同时反向检查目标每个可见 class 是否有源 UI 行。截图可用时作为平台渲染增量证据，不可用时由通过的静态矩阵替代 UI runtime 证据。
 - 可自动校验：Gate C 无条件独立运行 `validate_ui_source_target_matrix.py --strict`；源→目标缺节点和目标→源多节点都会失败；`parity_three_step_check.py` 只接受截图或 `evidence_mode=source-target-static` 且通过的验证产物，拒绝文字自评。
-- 人工验证：抽查矩阵任一行，必须能从源文件位置追到目标文件、节点/选择器、属性和值；修改 `112px` 为 `56px` 后门禁必须失败。
+- 人工验证：抽查矩阵任一行，必须能从源文件位置追到目标文件、节点/选择器、属性和值；修改 `56PX` 为 `112PX` 后门禁必须失败。
 - 关联专章/脚本：`source-analysis-rules.md` §7.1、`mapping-rules.md` §7.2.1、`validate_ui_static_matrix.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py`。
 
 ## 29. Taro 2 render helper 条件返回使 wx:for 数据源变成 null
@@ -674,7 +680,7 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：无编译报错；表现为视觉对比失真（标题偏大/字重偏轻/留白偏多）
 - 共性根因：mapping 阶段只抄了「模块名 + 子节点树」，未把每个组件 `body()` 顶部根 `View` 的 `padding/height/justifyContent` 与标题 `Text` 的 `fontSize/fontWeight/color/lineHeight` 写进该组件的几何合同；实现阶段为省事抽了一组泛化 card/title 类直接套用，导致源端逐组件几何被一套共用样式抹平。属 §7.2.1 几何约束映射未按组件粒度落地 + §13 自创源端没有的可见 UI（多出的 margin/字号）。
 - 错误过程：所有模块根节点套 `.workbench-module-card` + 标题套 `.workbench-module-title`（32px/600/24px margin）。
-- 正确过程：每个组件按源 `body()` 自带几何独立落 SCSS，所有像素字面量写 `px`；标题、标题行、padding、计数与标签分别保留自己的源端责任，不引入跨模块共用 card/title 类。
+- 正确过程：每个组件按源 `body()` 自带几何独立落 SCSS，所有固定像素字面量写大写 `PX`；标题、标题行、padding、计数与标签分别保留自己的源端责任，不引入跨模块共用 card/title 类。
 - 可自动校验：扩展 `validate_ui_static_matrix.py` / `validate_ui_source_target_matrix.py`，对每个组件断言「目标根节点不引用泛化 module-card/module-title 类，且标题 fontSize/fontWeight 与源 `body()` 一致」。
 - 人工验证：源截图与目标截图逐模块对比标题字号、字重、上下留白。
 - 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1（几何约束）、§7.4 规则 C（不自创源端没有的可见 UI）、§13；`references/validation/conversion-audit.md`。
@@ -691,7 +697,40 @@ handleHeaderEntranceTap = (e) => {
 - 人工验证：对每个 required 导航入口各抽测一条真实跳转，确认进入目标页而非弹 toast。
 - 关联专章/脚本：`references/miniapp/miniapp-framework.md` §11（`navigateToPage` 调用契约）、`references/mapping/mapping-rules.md` §10.2（导航操作）、§14（领域路由未进 routes）、`scripts/validate_pre_delivery.py`。
 
-## 36. 新问题记录模板
+## 36. 组件经公开 wrapper 调用时 Demo 未进入事实源
+
+- 现象：组件本体、直接调用方和 build 全部通过，但目标 Demo 缺少源 Demo 的大部分场景，甚至出现源端没有的示例；报告仍显示 required/supporting 全覆盖。
+- 流水线断点：组件调用点收集 → Gate A 事实范围 → Gate B/C 差集。
+- 报错/日志关键词：通常无编译错误；`call_site_candidate_count=1`、只选中 `BaseVisuals.kt`、缺少 `*DemoPage.kt`、Demo 场景数不一致。
+- 共性根因：Collector 只反向搜索组件类/builder 的直接调用；真实页面通过 `BaseVisuals.showXxx()` 等公开 wrapper 二次调用，Demo 只 import wrapper，不直接 import 组件，因此没有形成 `called-by` 事实边。后续门禁只能证明错误的窄范围完整。
+- 正确过程：直接调用点若包含公开 helper/wrapper，继续做一次有界反向搜索，记录 `caller → wrapper → component` 链；Demo 信号参与代表调用点排序。若用户要求 Demo 页面，Demo Page 必须作为独立页面事实源逐场景映射，不能根据组件 Attr/Event 自行合成近似 Demo。
+- 可自动校验：`analyze_kuikly_page.py` 输出 `call_depth=2` 与 `wrapper_chain`；回归测试要求 wrapper 间接调用的 `*DemoPage.kt` 进入候选并被选中。
+- 人工验证：比较源/目标 Demo 的分区、按钮数量、按钮文案、每个调用配置和依赖组件，差集必须为空。
+- 关联脚本：`scripts/analyze_kuikly_page.py`、`tests/test_conversion_pipeline.py`、Gate A/B/C。
+
+## 37. render helper 传事件函数后编译为空 anonymousFunc
+
+- 现象：按钮和文案正常显示，WXML 也有 `bindtap="anonymousFuncN"`，但点击无反应；编译 JS 中对应 `anonymousFuncN` 函数体为空。
+- 流水线断点：Taro 2 目标实现 → 编译产物门禁。
+- 报错/日志关键词：通常无运行异常；`bindtap="anonymousFunc0"`、`value:function anonymousFunc0(t){}`、点击无反应。
+- 共性根因：把稳定类 handler 当成普通参数传入 `renderXxx(..., handler)`；Taro 2 虽生成 render template 和事件名，却没有把参数函数正确落到生成方法体。源码、ESLint、build 和仅看 WXML 的检查都可能通过。
+- 正确过程：交互节点直接放在主 JSX 树并绑定稳定类方法；需要复用时只复用数据/样式，不通过 render helper 参数转发事件函数。
+- 可自动校验：`validate_taro2_wxml_bindings.py` 联合读取同名 `.js`，若 WXML 绑定的 `anonymousFuncN` 在编译 JS 中为空则失败；同时拒绝 `anonymousState__tempN` 自引用。
+- 人工验证：完整编译后逐个点击核心入口，确认 handler 改变 state/打开弹层；不能只检查按钮可见。
+- 关联脚本：`scripts/validate_taro2_wxml_bindings.py`、`tests/test_conversion_pipeline.py`。
+
+## 38. 锚定浮层读取错 rect 字段，方向失位/侧向完全不可见，视觉近似被误判通过
+
+- 现象：Top/Bottom 气泡出现在页面左上或翻转异常；Left 气泡完全不出现；箭头尖端、描边、背景和源端明显不同；build 与静态矩阵仍显示通过。
+- 流水线断点：平台坐标适配 | 首帧测量时序 | 资产映射 | 递归编译产物 | runtime/视觉验收。
+- 根因：微信 `boundingClientRect` 返回 `left/top`，目标只读取 Kuikly `Frame.x/y`，归一化后锚点成为 `(0,0)`；fixed/rect 坐标已排除原生导航栏却再次扣减；内容宽高还是 0 就开始淡入；源 PNG 箭头被 CSS 三角形替代；页面顶层 WXML 通过但 Host/Content 子组件模板未递归核实；视图 Host 又经控制 API barrel 具名重导出，完整 Taro 2 图把同一模块同时当普通 JS 与组件消费，可能只产 JS/JSON 而漏 WXML。
+- 错误过程：检查定位函数和 build 退出码 → 用通用 locator 覆盖四个方向 → 把所有视觉属性写成 `accepted-difference` → runtime unavailable 仍宣称完成。
+- 正确过程：rect 归一化显式兼容 `x/y` 与 `left/top`（保留合法 0）→ fixed 与 rect 使用同一视口坐标 → 测量完成后淡入 → 固定 anchor/content/viewport 验证四方向与上下边界 → 复用源箭头资产 → 视图入口直接 import、API barrel 只导出数据/Controller → 从入口 JSON 递归验证每个 `usingComponents` 的 JS/JSON/WXML 和父 WXML 标签。
+- 可自动校验：`targeted_taro_build.py` 的递归组件图验证；`validate_ui_source_target_matrix.py` 拒绝无 `accepted_by/acceptance_evidence/impact/target_expression` 的 accepted-difference；目标仓库方向几何单测必须覆盖 `left/top` rect 和四方向。
+- 人工验证：在同一锚点依次点击 Top/Bottom/Left/Right，逐一确认箭头指向、内容可见、关闭后可重开；再把锚点移动到边缘并滚动验证。
+- 关联专章/脚本：`mapping-rules.md` overlay family、`delivery-validation.md`、`scripts/targeted_taro_build.py`、`scripts/validate_ui_source_target_matrix.py`。
+
+## 39. 新问题记录模板
 
 后续新增问题按这个格式追加。**必须先抽象共性根因**（漏源码条件 / 自创无源 UI / VM 有数据但 View 不渲染却凭空捏造 / 合同空臆造 / 分级漏 required / 交互契约降档为静态平铺 / 共用泛化样式覆盖源端逐组件几何 / 项目 adapter 调用契约缺失（如 navigateToPage 误传完整路径） / Taro2 编译作用域 / UI 树扁平 / DTO 字段臆造 等），禁止把单页产品句写成 Skill 全局规则。页面特例只进该页 mapping/report。
 
@@ -710,14 +749,14 @@ handleHeaderEntranceTap = (e) => {
 
 写完后：能脚本化的改 analyzer/refine/gate/`validate_taro2_render_scope.py`；并视情况回写 `references/mapping/mapping-rules.md` / `references/mapping/interaction-parity.md` 等专章。
 
-## Taro 2：页面 SCSS 进不了自定义组件（工作台样式全丢）
+## Taro 2：祖先 SCSS 进不了子自定义组件（组件样式全丢）
 
-- 现象：页面 `index.scss` 有完整布局/色值，真机却像「未处理 UI」——经营数据暗底黑字、销售单竖排纯文本、金刚区/常用功能无卡片。
-- 报错/日志关键词：通常无编译错误；用户截图对比 Kuikly 一眼可见；组件 `index.json` 无 `addGlobalClass`、组件目录无 `index.wxss`。
-- 触发条件：为满足 `react/no-multi-comp` / preserve 边界把 UI 拆到 `components/*`，样式仍集中在页面 SCSS，且组件未声明 `addGlobalClass`。
-- 根因：**微信自定义组件默认样式隔离**（平台语法/运行时约束，见 `miniapp-framework.md` §9.1）。页面 WXSS 默认不进入组件内部；`@extend` 别名只影响编译进页面包的选择器，救不了隔离。
+- 现象：页面或父组件 `index.scss` 有完整布局/色值，真机却像「未处理 UI」——暗底消失、横排文字逐字竖排、内容盒收缩、卡片/圆角/内边距全部丢失。
+- 报错/日志关键词：通常无编译错误；用户截图对比 Kuikly 一眼可见；子组件目录没有自己的 `index.wxss`，对应 class 只出现在页面或父组件 WXSS。
+- 触发条件：把 UI 拆到 `components/*` 或嵌套自定义组件后，内部 class 的样式仍集中在页面/父组件 SCSS；尤其容易误以为子组件 `addGlobalClass` 能让父自定义组件 WXSS 穿透。
+- 根因：**微信自定义组件默认样式隔离**（平台语法/运行时约束，见 `miniapp-framework.md` §9.1）。父自定义组件 WXSS 不进入子组件内部；`addGlobalClass` 主要解决 app/page 全局类，不是任意父组件样式继承。`@extend` 也救不了隔离。
 - 错误写法：页面写 `.business-data-view { color:#fff }`，组件 JSX `className='business-data-view'`，组件类无 `options.addGlobalClass`。
-- 正确写法：每个相关组件 `static options = { addGlobalClass: true };`，或组件自带并 `import` SCSS；叶子 BEM（如 `my-sales-order-count-item`）必须有规则/别名；对齐工程内 `business-report` 等已有组件写法。
-- 可自动校验：扫描目标页 `components/**/index.jsx`，若引用了页面 SCSS 中的 class 且无 `addGlobalClass` / 无组件级 scss import，则 pre-delivery 失败（待增强脚本）。
+- 正确写法：组件内部 class 优先由组件自带并 `import './index.scss'`；确需 page/app 全局类时再声明并验证 `addGlobalClass`。父自定义组件样式不得作为子内部 class 的交付证据。
+- 可自动校验：`targeted_taro_build.py` 递归组件图比较子 WXML、子 WXSS 与父自定义组件 WXSS；子 WXML 使用、只在父 WXSS 定义而未在子 WXSS 定义的 class 立即失败。
 - 人工验证：DevTools 抽查经营数据白字、销售单五列横排、金刚区白底卡片；与 Kuikly 同视口对比。
 - 关联文件/脚本：`references/miniapp/miniapp-framework.md` §9.1 / §16.3、`references/mapping/conversion-pitfalls.md`、工程 `package-increase/pages/business-report/components/*`。

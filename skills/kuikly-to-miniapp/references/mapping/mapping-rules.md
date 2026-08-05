@@ -281,7 +281,7 @@ Kuikly 的 `IconUnicodeManager.getIcon(key)`、直接 `"\\uXXXX"` 和经 Attr/Be
 - 图片 URI 与 iconfont 标识必须分支处理；不能用 `contains("http")` 之外的默认文本透传替代 icon 映射。
 - 每个可达图标在 mapping inventory 中独立记录源 key/码位、目标 class/资源和 DevTools 视觉验证，不能仅以构建成功判定完成。
 - 图标对照表属于转换分析/映射知识和 `mapping_inventory` 证据，不应把某次页面或 demo 命中的少量 `key/codepoint → class` 表硬编码进通用业务组件。静态图标应由生成器直接产出已核对的目标 class；必须保持 Kuikly 动态 glyph 契约的复用组件，只做通用 `\\uXXXX → glyph` 归一化，并使用已核对一致的目标字体。
-- `WGFont.iconFont(size, key)` / `Icon.iconSize` 的 `size` 是字体度量，不能因为底层类型同为 Float 就复用盒模型换算。目标单位由渲染通道决定：本项目动态 inline 字体使用逻辑 `px`，SCSS 则经 PostCSS `pxtransform`；mapping 必须记录换算前后的等价值并核对编译 WXSS，禁止混用或重复翻倍。
+- `WGFont.iconFont(size, key)` / `Icon.iconSize` 的 `size` 是字体度量，不能因为底层类型同为 Float 就复用盒模型换算。动态 inline 与 SCSS 均使用源数值大写 `PX`，绕过 PostCSS `pxtransform`；mapping 必须记录源值、源码值和编译值并核对编译 WXSS，禁止重复翻倍。
 
 #### 事实源
 
@@ -467,8 +467,15 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 #### 强制映射步骤
 
 1. **映射调用方，不只映射框架组件**：`PopViewSelectController` 可 noise；`showInviteActionSheet` / `createPopover(...)` 等 feature 调用必须 required，并带本表 `ui_form`。
-2. **一源一形态**：同一页可同时有一级 `anchored-popover` + 二级 `action-sheet`（例如「+」菜单 vs「邀请粉丝方式」），禁止合并成一个 sheet。
-3. **`target_contract` 最少字段**（缺任一不得 `done`）：
+2. **锚点坐标先归一化**：Kuikly `Frame.x/y` 与微信 `boundingClientRect.left/top` 是不同字段；
+   fixed 浮层应和 rect 使用同一可视窗口坐标系，原生导航栏不能重复计入。四方向和边界翻转必须以
+   固定 rect/content/viewport fixture 验证，不能只检查公式存在。
+3. **先测量再显现**：依赖内容宽高的定位必须在 selector query/layout 完成后再淡入，避免首帧从
+   `(0,0)` 或未测量宽高闪现。
+4. **视觉资产不擅自近似**：源端若有带描边、圆角尖端或阴影的箭头图片，应复用该资产；CSS 三角形
+   等近似属于可见差异，只有具名产品接受证据才能使用 `accepted-difference`。
+5. **一源一形态**：同一页可同时有一级 `anchored-popover` + 二级 `action-sheet`（例如「+」菜单 vs「邀请粉丝方式」），禁止合并成一个 sheet。
+6. **`target_contract` 最少字段**（缺任一不得 `done`）：
 
 | 字段 | 含义 |
 |---|---|
@@ -478,8 +485,8 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 | `mask` | transparent / dimmed |
 | `reuse_evidence` | 同业务已打开核对的 miniapp 组件路径；无则 `composed` 并说明 |
 
-4. **知识库表项写法**：Feedback 行只写「候选 + 必须先读调用方」；细则以本小节为准。新增 Feedback 组件时同步补一行形态枚举，禁止再写含糊的「Picker/Popup + 选项列表」。
-5. **Gate / 人工**：mapping 含弹层调用方且 `ui_form` 空 → 阻断；实现形态与 `ui_form` 不一致 → 不得标完成。
+7. **知识库表项写法**：Feedback 行只写「候选 + 必须先读调用方」；细则以本小节为准。新增 Feedback 组件时同步补一行形态枚举，禁止再写含糊的「Picker/Popup + 选项列表」。
+8. **Gate / 人工**：mapping 含弹层调用方且 `ui_form` 空 → 阻断；实现形态与 `ui_form` 不一致 → 不得标完成。
 
 ## 7. UI、布局与样式
 
@@ -527,17 +534,17 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 
 单位必须按**属性语义和落点**分类，禁止“一种 converter 处理所有 Float”：
 
-| 源属性 | JSX 动态 style | SCSS（designWidth=750 且 pxtransform 开启） |
+| 源属性 | JSX 动态 style | SCSS（绕过 Taro 2 pxtransform） |
 |---|---|---|
-| `fontSize` / `WGFont.iconFont` / icon glyph size | 源数值 `px` | 写经 750 设计宽换算的设计值，并检查编译后 WXSS |
-| width/height/padding/margin/radius/image box | 源数值 `px`，不乘 2 | 通常 `source * 2 + px`，编译产物由项目 PostCSS 决定 |
-| 已经是 target 设计值的 preset | 原值 `px` | 禁止再次乘 2 |
+| `fontSize` / `WGFont.iconFont` / icon glyph size | 源数值 `PX` | 源数值 `PX`，并检查编译后 WXSS 未变成 `rpx` |
+| width/height/padding/margin/radius/image box | 源数值 `PX`，不乘 2 | 源数值 `PX`，不乘 2 |
+| 已经是 target 设计值的 preset | 原值 `PX` | 原值 `PX`，禁止再次换算 |
 
 视觉矩阵的精确数值行必须声明渲染通道与源语义：`render_channel` 取
-`scss-postcss` 或 `jsx-inline`，`source_semantic` 取 `geometry`、`font-metric` 或
+`scss-uppercase-px` 或 `jsx-inline`，`source_semantic` 取 `geometry`、`font-metric` 或
 经批准的 target 设计值语义。`jsx-inline` 还必须提供可在目标源码中定位的
-`target_expression`。门禁要求 JSX inline 字体和几何都保持源数值 `px`，并扫描本次全部
-页面、组件、Demo 和新增依赖：拒绝任意 `rpx` token，以及
+`target_expression`。门禁要求 SCSS 与 JSX inline 字体和几何都保持源数值大写 `PX`，并扫描
+本次全部页面、组件、Demo 和新增依赖：拒绝任意 `rpx`、小写 `px` token，以及
 `rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch` 长度字面量。`%` 仅表达有源码依据的比例，
 不能用来逃避固定像素合同；不能再仅凭 `fontSize`/`width` 的数字类型猜测单位。
 
@@ -831,9 +838,14 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 | `.map(([key, title]) =>` | 对象数组 + `item.key` | 同脚本 |
 | `render*(item)` 内 `onClick={() => foo(item.x)}` | `data-*` + dataset handler | 同脚本 §23；多入口不可跳同一 URL |
 | render helper 内 list 动态 ref 捕获 item/index | 拆行组件、selector query 或主 render ref | 检查编译 chunk 的自由变量 |
+| JSX `buildHeader/buildItem` 内读取或解构 `this.props/state` | 主 `render()` 解构后传入纯数据；事件使用稳定类方法 | `validate_taro2_render_scope.py`；构建不得出现 `renderBuild*` 解构告警 |
 | 只验证 build | 非空 fixture 跑完整数据链 | WXML loop + 真实行组件 |
 
-每个 `render*` 方法必须局部解构它使用的 `this.state`、`this.props` 和 Store 字段。编译后运行 `validate_taro2_wxml_bindings.py`，确认没有 `store.*` 或 `pageStore.*`。命中上表任一行时，按 `references/mapping/conversion-pitfalls.md` §17–21 **自愈闭环**修复后再交付。
+每个 `render*` 方法必须局部解构它使用的 `this.state`、`this.props` 和 Store 字段。返回 JSX 的
+`build*` 方法会被 Taro 2 内部提升为 `renderBuild*`，不得在 helper 内访问这些 owner；必须从主
+`render()` 传入纯数据。编译后运行 `validate_taro2_wxml_bindings.py`，确认没有 `store.*` 或
+`pageStore.*`。命中上表任一行时，按 `references/mapping/conversion-pitfalls.md` §17–21
+**自愈闭环**修复后再交付。
 
 ## 14. 官方 Taro 规范合规映射
 

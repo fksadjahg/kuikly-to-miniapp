@@ -8,8 +8,8 @@
 
 | 阶段 | 必读 | 按需读取 |
 |---|---|---|
-| 接单 / prepare | `toolchain-workflow.md` §1–2；`generation-gates.md` §1 总览 | 只有执行/恢复流水线才读 `pipeline-config.md` |
-| 收集 | `source-collection-rules.md`；`kuikly-framework.md` §1–3、§14–15 | 按源码符号读 framework §4–13 |
+| 接单 / prepare | `risk-adaptive-pipeline.md`；`toolchain-workflow.md` §1–2；`generation-gates.md` §1 总览 | 只有执行/恢复流水线才读 `pipeline-config.md` |
+| 收集 | `conversion-probe.json`、`capability-reading-plan.json`；`source-collection-rules.md` §1–4；`kuikly-framework.md` §1–3、§14–15 | 按能力计划读 framework §4–13；出现提升信号时读 collection 对应专题 |
 | 分析 / refine | `source-analysis-rules.md` §1–2、§15–17 | 按 collector 发现的能力读 §3–14 |
 | 映射 / Gate B | `mapping-rules.md` §1、§15；`generation-gates.md` Gate B；`interaction-parity.md` | 按能力分类读取 mapping §2–14；需要路由时读 `page-route-map.json` |
 | 实现 | pitfalls 的“基础必读”路线；当前 mapping/interaction/UI outline | 按能力和错误签名读取 pitfalls 专题，不读无关条目 |
@@ -72,7 +72,8 @@ UI 任务无论简单或复杂都必须读取 §7.4 全局视觉三硬规则；�
 
 ## 不可省略的门禁
 
-- 收集前必须掌握当前入口涉及的 Kuikly framework 章节和完整 source collection 规则。
+- 收集前必须读 Probe 能力计划、collection §1–4 和当前入口涉及的 framework 章节；出现截断、
+  未解析/动态依赖、平台能力或 Gate A blocker 时，再完整读取 collection 对应专题并扩大事实切片。
 - 写代码前必须读取 pitfalls 基础路线及当前能力专题；不再要求全文读取无关问题。
 - 宣称完成前必须执行 `delivery-validation.md` 定义的校验和 Gate C；文档按需读取不能替代
   `parity_three_step_check.py --strict`、严格 audit 或终态断言。

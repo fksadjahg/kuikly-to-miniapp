@@ -84,13 +84,13 @@ def jsx_node(node: dict, level: int, custom: set[str]) -> list[str]:
     return lines
 
 
-def scaled_values(expression: str) -> list[str]:
+def pixel_values(expression: str) -> list[str]:
     values = re.findall(r"-?\d+(?:\.\d+)?", expression)
-    return [f"{float(value) * 2:g}px" for value in values]
+    return [f"{float(value):g}PX" for value in values]
 
 
 def css_value(constraint: str, expression: str) -> str | None:
-    values = scaled_values(expression)
+    values = pixel_values(expression)
     if constraint in {"height", "width", "fontSize", "borderRadius", "padding", "margin", "position"}:
         return " ".join(values) if values else None
     if constraint == "opacity":
@@ -126,7 +126,7 @@ def generate_scss(analysis: dict) -> str:
         if node and value:
             prop = names.get(item.get("constraint"), item.get("constraint"))
             by_node.setdefault(str(node), []).append((str(prop), value))
-    blocks = [".kuikly-page {\n  min-height: 100vh;\n}"]
+    blocks = [".kuikly-page {\n  min-height: 100%;\n}"]
     for node, declarations in by_node.items():
         body = "\n".join(f"  {prop}: {value};" for prop, value in declarations)
         blocks.append(f".{class_name(node)} {{\n{body}\n}}")
@@ -233,7 +233,8 @@ def main() -> None:
                 "target_locator": f".{class_name(item['ui_node'])}",
                 "target_property": item.get("constraint"),
                 "target_value": value,
-                "conversion": "scaled",
+                "conversion": "identity",
+                "render_channel": "scss-uppercase-px",
             })
     (target / "ui-source-target-matrix.json").write_text(
         json.dumps({"schema_version": "1.0", "rows": rows}, ensure_ascii=False, indent=2) + "\n",

@@ -244,7 +244,10 @@ configure({ enforceActions: 'observed' });
 
 ## 9. 样式、尺寸、资源与导航栏
 
-工程 `designWidth=750`，pxtransform 开启。SCSS 中设计稿 `px` 会转为目标单位；JS 动态尺寸使用项目 `pxTransform`/Taro 能力。Kuikly dp/pt 不能机械等于 750 设计稿 px，应对照目标分包相邻页面和视觉比例。
+工程 `designWidth=750`，pxtransform 开启。转换产物的固定长度必须写大写 `PX`，借助 CSS
+单位大小写不敏感但 Taro 2 pxtransform 只处理小写 `px` 的行为，避免源码被改写为 `rpx`。
+SCSS 与 JSX 动态 helper 都保持 Kuikly 源数值并输出 `PX`，不得先乘 2；小写 `px`、`rpx`
+及其他长度单位由 pre-delivery 门禁拒绝。仍需对照相邻页面和视觉证据核对字体度量与平台差异。
 
 常见规则：
 

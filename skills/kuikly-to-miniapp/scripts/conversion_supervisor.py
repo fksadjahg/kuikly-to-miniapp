@@ -37,7 +37,7 @@ COMPONENT_FAST_PATH_MAX_PUBLIC_CONTRACTS = 32
 COMPONENT_FAST_PATH_MAX_INTERACTION_FAMILIES = 6
 COMPONENT_FAST_PATH_MAX_ENTRY_UI_NODES = 80
 COMPONENT_FAST_PATH_MAX_PRESERVE_DEPENDENCIES = 6
-MAX_PARALLEL_SHARED_INPUT_BYTES = 256 * 1024
+MAX_PARALLEL_SHARED_INPUT_BYTES = 64 * 1024
 
 
 def load_json(path: Path, default=None):
@@ -228,6 +228,7 @@ def build_planning_brief(
 ) -> Path:
     """Write an agent-sized index; canonical JSON stays available for on-demand lookup."""
     brief_path = work_dir / "planning-brief.json"
+    probe = load_json(work_dir / "conversion-probe.json", {})
     preserve = [
         {
             "source_id": item.get("source_id"),
@@ -238,11 +239,31 @@ def build_planning_brief(
         for item in as_list(inventory.get("components"))
         if item.get("boundary_policy") == "preserve"
     ]
+    feature_index = [
+        {
+            "source_id": item.get("source_id"),
+            "category": item.get("category") or item.get("kind"),
+            "delivery_tier": item.get("delivery_tier") or item.get("tier"),
+            "evidence_paths": sorted(feature_evidence_paths(item)),
+        }
+        for item in tiers
+    ]
+    feature_index_path = work_dir / "planning-feature-index.json"
+    save_json(feature_index_path, {
+        "schema_version": 1,
+        "policy": "canonical planning index; query by source_id/category, do not inject whole file",
+        "features": feature_index,
+    })
     brief = {
         "schema_version": 1,
         "policy": "compact-agent-index; query canonical artifacts only for assigned source_ids",
         "identity": analysis.get("identity") or {},
         "source_kind": source_kind(analysis, collector),
+        "adaptive_probe": {
+            "capabilities": probe.get("capabilities") or [],
+            "risk": probe.get("risk") or {},
+            "required_expansions": probe.get("required_expansions") or [],
+        },
         "coverage_summary": {
             key: (collector.get("coverage") or {}).get(key)
             for key in (
@@ -250,17 +271,10 @@ def build_planning_brief(
                 "selected_call_site_count", "truncated",
             )
         },
-        "features": [
-            {
-                "source_id": item.get("source_id"),
-                "category": item.get("category") or item.get("kind"),
-                "delivery_tier": item.get("delivery_tier") or item.get("tier"),
-                "evidence_paths": sorted(feature_evidence_paths(item)),
-            }
-            for item in tiers
-        ],
+        "features": feature_index,
         "preserve_boundaries": preserve,
         "canonical_artifacts": {
+            "feature_index": str(feature_index_path),
             "source_analysis": str(work_dir / "source-analysis.refined.json"),
             "component_inventory": str(work_dir / "component-inventory.json"),
             "interaction_draft": str(work_dir / "interaction-contracts.draft.json"),
@@ -269,9 +283,24 @@ def build_planning_brief(
     }
     save_json(brief_path, brief)
     if brief_path.stat().st_size > MAX_PARALLEL_SHARED_INPUT_BYTES:
-        raise SystemExit(
-            "planning brief exceeds 256 KiB; create task-specific source_id slices before spawning agents"
+        counts = {}
+        for item in feature_index:
+            category = str(item.get("category") or "unknown")
+            counts[category] = counts.get(category, 0) + 1
+        brief["feature_counts"] = counts
+        brief["feature_count"] = len(feature_index)
+        brief["features"] = feature_index[:120]
+        brief["omitted_feature_count"] = max(0, len(feature_index) - 120)
+        brief["preserve_boundary_count"] = len(preserve)
+        brief["preserve_boundaries"] = preserve[:50]
+        brief["omitted_preserve_boundary_count"] = max(0, len(preserve) - 50)
+        brief["policy"] = (
+            "compact-agent-index; sampled source_ids only; query planning-feature-index.json "
+            "by assigned category/source_id without loading the whole file"
         )
+        save_json(brief_path, brief)
+    if brief_path.stat().st_size > MAX_PARALLEL_SHARED_INPUT_BYTES:
+        raise SystemExit("planning brief still exceeds 64 KiB after deterministic compaction")
     return brief_path
 
 
@@ -287,6 +316,9 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         load_json(work_dir / "source-analysis.json", {}),
     )
     collector = load_json(work_dir / "analysis.json", {})
+    probe = load_json(work_dir / "conversion-probe.json", {})
+    probe_capabilities = set(as_list(probe.get("capabilities")))
+    probe_risk = probe.get("risk") or {}
     static_demo = (collector.get("page_profile") or {}).get("fast_path") is True
     inventory = load_json(work_dir / "component-inventory.json", {})
     features = source_features(analysis)
@@ -335,11 +367,34 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
             + len(component_fast_path["direct_effect_collections"])
         )
     )
-    score = (
-        component_decision_score
-        if source_kind(analysis, collector) == "component"
-        else raw_score
+    decision_groups = set()
+    if probe_capabilities & {"request", "route", "storage", "module_bridge", "event_bus"}:
+        decision_groups.add("effects")
+    if probe_capabilities & {"events", "route", "request", "lifecycle", "ref_controller", "timer_async"}:
+        decision_groups.add("interactions")
+    if probe_capabilities & {"list", "assets"} or visual or components:
+        decision_groups.add("ui")
+    if probe_capabilities & {"platform", "module_bridge"}:
+        decision_groups.add("platform")
+    if "dynamic_dispatch" in probe_capabilities:
+        decision_groups.add("ambiguity")
+    if int((probe_risk.get("vector") or {}).get("dependency") or 0) >= 2:
+        decision_groups.add("dependency")
+    adaptive_score = (
+        int(probe_risk.get("total") or 0)
+        + len(decision_groups) * 3
+        + min(len(source_files), 8)
     )
+    if probe:
+        score = (
+            max(component_decision_score, adaptive_score)
+            if source_kind(analysis, collector) == "component"
+            else adaptive_score
+        )
+        planning_basis = "risk-adaptive-v1"
+    else:
+        score = component_decision_score if source_kind(analysis, collector) == "component" else raw_score
+        planning_basis = "legacy-evidence-fallback"
     if static_demo:
         complexity, workers = "L1-static-demo", 1
     elif component_fast_path["eligible"]:
@@ -362,16 +417,39 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         or len(components) + len(visual) >= 2
         )
     )
-    selected = list(PARALLEL_TASKS[:workers]) if should_split else []
     lightweight_ui_required = (
         outline_required(inventory, source_kind=source_kind(analysis, collector))
         and not static_demo
         and not component_fast_path["eligible"]
     )
-    if should_split and lightweight_ui_required and not any(
-        task_id == "ui-components" for task_id, _ in selected
-    ):
-        selected[-1] = next(item for item in PARALLEL_TASKS if item[0] == "ui-components")
+    selected = []
+    if should_split:
+        if not probe:
+            selected = list(PARALLEL_TASKS[:workers])
+            if lightweight_ui_required and not any(
+                task_id == "ui-components" for task_id, _ in selected
+            ):
+                selected[-1] = next(
+                    item for item in PARALLEL_TASKS if item[0] == "ui-components"
+                )
+        else:
+            wanted = {"mapping"}
+            if "effects" in decision_groups or "dependency" in decision_groups:
+                wanted.add("target-reuse")
+            if "interactions" in decision_groups or interactions:
+                wanted.add("interactions")
+            if lightweight_ui_required or "ui" in decision_groups:
+                wanted.add("ui-components")
+            selected = [item for item in PARALLEL_TASKS if item[0] in wanted][:workers]
+            if lightweight_ui_required and selected and not any(
+                task_id == "ui-components" for task_id, _ in selected
+            ):
+                selected[-1] = next(
+                    item for item in PARALLEL_TASKS if item[0] == "ui-components"
+                )
+            if len(selected) < 2:
+                should_split = False
+                selected = []
     ui_outline_draft = work_dir / "ui-outline.draft.json"
     if lightweight_ui_required and not ui_outline_draft.exists():
         save_json(ui_outline_draft, build_ui_outline_draft(analysis, inventory))
@@ -399,12 +477,22 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
                 f"合并重复广告位或技术 wrapper 时写 disposition，完成后把 reviewed 产物写到 {output_file}。"
             )
         inputs = [str(planning_brief)]
+        optional_input = None
         if task_id == "target-reuse":
-            inputs.append(str(work_dir / "target-decisions.draft.json"))
+            optional_input = work_dir / "target-decisions.draft.json"
         elif task_id == "interactions":
-            inputs.append(str(work_dir / "interaction-contracts.draft.json"))
+            optional_input = work_dir / "interaction-contracts.draft.json"
         if task_id == "ui-components":
-            inputs.append(str(ui_outline_draft))
+            optional_input = ui_outline_draft
+        if optional_input and optional_input.is_file():
+            declared_bytes = sum(Path(item).stat().st_size for item in inputs)
+            if declared_bytes + optional_input.stat().st_size <= MAX_PARALLEL_SHARED_INPUT_BYTES:
+                inputs.append(str(optional_input))
+            else:
+                prompt += (
+                    f"候选产物 {optional_input} 超过共享输入预算，不得整文件注入；"
+                    "只按当前能力类别/source_id 定点查询。"
+                )
         input_bytes = sum(
             Path(item).stat().st_size
             for item in inputs
@@ -412,13 +500,19 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         )
         if input_bytes > MAX_PARALLEL_SHARED_INPUT_BYTES:
             raise SystemExit(
-                f"task {task_id} inputs exceed 256 KiB; create a narrower source_id slice"
+                f"task {task_id} inputs exceed 64 KiB; create a narrower source_id slice"
             )
         tasks.append({
             "id": task_id,
             "status": previous.get("status", "pending"),
             "mode": "agent-readonly",
             "context_policy": "fork_turns=none; compact brief first; canonical lookup by source_id only",
+            "watchdog": {
+                "checkpoint_seconds": 30,
+                "first_material_result_seconds": 90,
+                "on_first_timeout": "interrupt and reissue implementation-only/source_id-scoped task",
+                "on_second_timeout": "primary agent takes over; do not spawn replacement planners",
+            },
             "description": description,
             "inputs": inputs,
             "input_bytes": input_bytes,
@@ -438,8 +532,12 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         "complexity": complexity,
         "score": score,
         "should_split": should_split,
-        "recommended_workers": workers if should_split else 1,
+        "recommended_workers": len(selected) if should_split else 1,
         "metrics": {
+            "planning_basis": planning_basis,
+            "probe_risk": probe_risk,
+            "probe_capabilities": sorted(probe_capabilities),
+            "decision_groups": sorted(decision_groups),
             "required_supporting": len(tiers),
             "raw_atom_score": raw_score,
             "decision_score": score,
@@ -462,6 +560,13 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         "serial_barriers": ["gate-a", "merge-plan", "gate-b", "implementation", "build", "gate-c"],
         "tasks": tasks,
     }
+    if previous_graph:
+        previous_semantic = dict(previous_graph)
+        current_semantic = dict(graph)
+        previous_semantic.pop("generated_at", None)
+        current_semantic.pop("generated_at", None)
+        if previous_semantic == current_semantic and previous_graph.get("generated_at"):
+            graph["generated_at"] = previous_graph["generated_at"]
     save_json(work_dir / "task-graph.json", graph)
     return graph
 
@@ -651,7 +756,15 @@ def main() -> None:
             Path(args.work_dir).resolve(),
             Path(args.target).resolve() if args.target else None,
         )
-        print(json.dumps(graph, ensure_ascii=False))
+        print(json.dumps({
+            "task_graph": str(Path(args.work_dir).resolve() / "task-graph.json"),
+            "complexity": graph.get("complexity"),
+            "score": graph.get("score"),
+            "should_split": graph.get("should_split"),
+            "recommended_workers": graph.get("recommended_workers"),
+            "tasks": [item.get("id") for item in graph.get("tasks") or []],
+            "planning_basis": (graph.get("metrics") or {}).get("planning_basis"),
+        }, ensure_ascii=False))
         return
     if args.max_cycles < 1:
         raise SystemExit("--max-cycles must be >= 1")

@@ -11,6 +11,16 @@ from pathlib import Path
 
 IMPLEMENTED = {"implemented", "equivalent", "verified", "done", "complete", "accepted-difference"}
 PRESERVE_LEVELS = {"reuse-component", "new-component", "platform-adapter", "reuse", "project-adapter"}
+INLINE_COMPONENT_ALIASES = {
+    "View": {"View"},
+    "Row": {"View"},
+    "Column": {"View"},
+    "List": {"ScrollView"},
+    "Hover": {"View"},
+    "Image": {"Image"},
+    "Text": {"Text"},
+    "Input": {"Input"},
+}
 
 
 def mapping_entries(document):
@@ -67,6 +77,14 @@ def compiled_components(compiled: Path | None):
     return names
 
 
+def compiled_render_exists(compiled: Path | None) -> bool:
+    """内联原子不会出现在 usingComponents；非空 WXML 才是其编译图证据。"""
+    if not compiled or not compiled.exists():
+        return False
+    candidates = list(compiled.rglob("*.wxml")) if compiled.is_dir() else [compiled.with_suffix(".wxml")]
+    return any(path.is_file() and path.stat().st_size > 0 for path in candidates)
+
+
 def has_symbol(text: str, name: str) -> bool:
     return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text))
 
@@ -101,6 +119,8 @@ def main():
     target = Path(args.target).resolve()
     files, text, imports, jsx, helpers = read_targets(target)
     compiled = compiled_components(Path(args.compiled_target).resolve() if args.compiled_target else None)
+    compiled_target = Path(args.compiled_target).resolve() if args.compiled_target else None
+    compiled_render = compiled_render_exists(compiled_target)
     rows = []
     violations = []
     for component in inventory.get("components") or []:
@@ -110,22 +130,35 @@ def main():
         target_name = str((mapping or {}).get("target") or "")
         target_evidence = (mapping or {}).get("target_evidence") or []
         preserve = component.get("boundary_policy") == "preserve"
-        mapping_ok = bool(mapping) and (
+        inline_allowed = component.get("boundary_policy") == "inline-allowed"
+        mapping_ok = inline_allowed or (bool(mapping) and (
             (mapping.get("status") in IMPLEMENTED)
             or mapping.get("status") == "planned"
-        )
+        ))
         boundary_ok = not preserve or level in PRESERVE_LEVELS
-        source_present = bool(target_name) and (
+        inline_aliases = INLINE_COMPONENT_ALIASES.get(component["name"], {component["name"]})
+        inline_owner = re.sub(r"View$", "", str(component.get("owner") or ""))
+        inline_source_present = inline_allowed and any(
+            has_symbol(text, alias) or alias in jsx for alias in inline_aliases
+        )
+        # 入口依赖的 WGButton/WGImage 内部原子由已复用的父组件承接，不会再次出现在当前 JSX。
+        if inline_allowed and not inline_source_present and inline_owner:
+            inline_source_present = (
+                inline_owner in text and compiled_name_matches(inline_owner, compiled)
+            )
+        source_present = inline_source_present or (bool(target_name) and (
             has_symbol(text, component["name"])
             or any(has_symbol(text, token) for token in re.findall(r"[A-Z][A-Za-z0-9_]+", target_name))
             or bool(target_evidence)
-        )
+        ))
         compiled_ok = bool(compiled) and (
             component["name"] in compiled
             or compiled_name_matches(component["name"], compiled)
         )
+        if inline_allowed or level in {"platform-adapter", "project-adapter"}:
+            compiled_ok = source_present and compiled_render
         if level in {"composed-inline", "composed", "direct"} and not preserve:
-            compiled_ok = source_present and bool(helpers or jsx)
+            compiled_ok = source_present and compiled_render
         if not mapping_ok:
             violations.append(f"{source_id}: missing or non-planned/non-implemented mapping")
         if not boundary_ok:

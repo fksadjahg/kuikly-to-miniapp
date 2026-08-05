@@ -39,6 +39,14 @@ Kuikly 源码是业务事实源。保持参数、状态、请求、交互顺序�
 未知 Kuikly API 只在 bundled references 不足时查 `kuikly_doc/basic_reference.md` 与
 `extended_reference.md`，不得仅凭名称推断。
 
+## 统一风险自适应原则
+
+所有 Page 和 ComposeView 都走同一固定八阶段与同一 Gate A/B/C。`prepare` 首先运行廉价
+`probe_conversion.py`，生成风险向量、能力阅读计划和首轮收集预算；阶段内只处理当前已证明的
+能力。任何截断、未解析/动态依赖、新能力、目标合同歧义或验证失败都会提升对应能力切片。
+简单任务因没有提升信号自然快速收敛，不另设低标准快流程；具体协议见
+[`references/workflow/risk-adaptive-pipeline.md`](references/workflow/risk-adaptive-pipeline.md)。
+
 ## 默认入口与持续恢复
 
 完整转换优先执行：
@@ -53,8 +61,8 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 
 流水线暂停后继续处理，不把内部状态直接交还用户：
 
-- `gate-ab`：按 `conversion-plan.json.blockers` 修正 source analysis、mapping、UI outline
-  或 interaction contracts，再从 Gate A/B 恢复。
+- `gate-ab`：优先读取 `unresolved-decisions.json`，只修正列出的 source ID/规划任务；
+  `gate-ab-checkpoints.json` 中仍新鲜的 refine/Gate A/resolve/Gate B 子检查点直接复用。
 - `implementation=waiting-codex`：逐项消费 `implementation_queue`，由单一写者完成目标代码，
   同步 mapping evidence 后恢复。
 - `needs-codex-repair` / `codex-repair-required`：读取失败阶段和
@@ -72,10 +80,11 @@ python3 scripts/conversion_supervisor.py supervise \
 
 ### 1. Prepare 与 Gate A
 
-`prepare_conversion.py` 生成 collector、AST/UI tree、语义分析、组件 inventory、IR 和
-mapping 草稿。默认分析只消费 `entry_reachable_source_files`；候选文件不得自动成为页面责任。
+`prepare_conversion.py` 先生成 `conversion-probe.json` 与 `capability-reading-plan.json`，再生成
+collector、AST/UI tree、语义分析、组件 inventory、IR 和 mapping 草稿。默认分析只消费
+`entry_reachable_source_files`；候选文件不得自动成为页面责任。
 
-- 页面默认收集 `6/3/400` 并自动扩容。
+- 低风险页面首轮收集 `4/2/160` 并自动扩容；中高风险直接从 `6/3/400` 开始。
 - 组件默认收集 `3/1/40` 且不自动扩容；契约边界必须明确复核。
 - 组件先发现全部调用点，再按 Attr/Event/ref/回调/条件和 Demo 覆盖自动排序，只有两个代表
   调用点进入完整源码上下文；其余候选仅保留索引证据。
@@ -85,6 +94,8 @@ mapping 草稿。默认分析只消费 `entry_reachable_source_files`；候选�
   manifest 或 collector 实现变化时自动失效。页面自动扩容必须复用同一内存索引。
 - collector 截断、依赖/资产/符号未解决、AST/UI 覆盖不足或 `analysis_blockers` 非空时，
   Gate A 必须阻断。
+- Gate A 成功证据绑定 source analysis、collector、component inventory、validator 实现和输出 hash；
+  只合并规划任务时不得重复 refine 或 Gate A。
 
 具体收集与 Delivery Tier 规则只读 source references 和 `generation-gates.md` Gate A。
 
@@ -93,15 +104,17 @@ mapping 草稿。默认分析只消费 `entry_reachable_source_files`；候选�
 `resolve_conversion_plan.py` 生成可执行 mapping、交互合同和 implementation queue。
 required + supporting 能力、可见 UI、交互链和 preserve 组件合同必须完整；搜索命中只能
 产生 reuse candidate，打开目标实现和调用方核对后才能确认复用。
+Gate B 失败时只消费 `unresolved-decisions.json`；禁止把完整 mapping/source-analysis 再注入
+Agent 上下文。成功时该文件必须为 `status=ready`、`unresolved_count=0`。
 
 当 `task-graph.json.should_split=true` 时，按 `task-orchestration.md` 使用私有
 `parallel/<task-id>/` 产物，主线程校验证据并合并；目标业务代码、共享 JSON、路由和报告
 始终保持单写者。多区域页面必须先审核 `ui-outline.json`，但 outline 不替代 Gate C 的
 逐节点视觉矩阵。
 
-单个 ComposeView 默认先评估 `single-presentation-component-v1` 快路径。无 request、route、
+Supervisor 对所有任务统一按风险与未决策能力组规划；单个 ComposeView 无 request、route、
 storage/cache、module、event bus 或平台副作用，且正向业务文件、公开合同、gesture family、
-入口 UI 节点和唯一 preserve 依赖均在监督器上限内时，强制主 agent 单写：不拆四个通用
+入口 UI 节点和唯一 preserve 依赖均在监督器上限内时，会自然收敛为单写者：不拆四个通用
 planning worker，不要求页面级 UI outline；完整 source IDs 仍由 mapping、interaction 和 Gate C
 逐项验证。复杂度禁止把 AST builtin、视觉原子和已计入 delivery 的 event/visual 重复加权。
 
@@ -118,22 +131,29 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 
 - 目标页面、Store、API adapter 和组件保持单一写者。
 - UI 节点、条件、文案、资产和每条视觉属性保留独立 source ID 与目标证据。
-- **单位硬约束**：目标 JS/JSX/TS/TSX/SCSS/CSS 的显式长度字面量只能使用 `px`；禁止
+- **单位硬约束**：目标 JS/JSX/TS/TSX/SCSS/CSS 的显式固定长度只能使用大写 `PX`；非大写
+  写法（`px`/`Px`/`pX`）同样禁止，其中小写 `px` 会被 Taro 2 pxtransform 重写为 `rpx`。另禁止
   `rpx`、`rem`、`em`、`vw`、`vh`、`vmin`、`vmax`、`pt`、`pc`、`cm`、`mm`、`in`、
-  `ex`、`ch`，动态 helper 也只能输出 `px`。`%` 只用于有源码依据的比例布局；`ms/s`、
-  `deg` 和无单位 CSS 值不属于长度单位。源码值、PostCSS 编译值和视口换算必须在矩阵中分开记录。
+  `ex`、`ch`，动态 helper 也只能输出大写 `PX`。`%` 只用于有源码依据的比例布局；`ms/s`、
+  `deg` 和无单位 CSS 值不属于长度单位。大写 `PX` 绕过 pxtransform，数值保持 Kuikly 源值，
+  禁止再乘 2；源码值、编译值和视口换算必须在矩阵中分开记录。
 - 新写或实质重写文件包含中文来源说明；生命周期、业务 action、请求 settle、适配器、
   imperative ref、复杂 render helper 和平台 workaround 说明职责、时序与约束。
+- 自定义组件内部 class 的样式必须由该组件自身 import 并生成 WXSS，或有已验证的页面/app
+  全局样式合同；父自定义组件的 SCSS 不能作为子组件内部样式证据，`addGlobalClass` 不能替代
+  父→子组件隔离边界验证。
 
 ### 4. Pre-delivery、Build、Runtime 与 Gate C
 
 验证顺序和命令只以 `delivery-validation.md` 为准。默认流水线会：
 
-1. 对本次新增或修改的页面、组件、Demo 等全部目标根目录执行单位门禁，拒绝任意 `rpx`
-   token 和非 `px` 长度字面量，再校验 ESLint、import/export、路由、组件入口和 render scope。
+1. 对本次新增或修改的页面、组件、Demo 等全部目标根目录先执行 Taro 2 源码预检与单位门禁，
+   拒绝 builtin 名冲突、props rest、全局 ESLint 禁用、JSX render prop、任意 `rpx` token、
+   非大写 `px/Px/pX` token 和非 `PX` 长度字面量，再校验 ESLint、import/export、路由、组件入口和 render scope。
 2. 反查 UI source-target 矩阵。
 3. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
-4. 校验编译 JS/JSON/WXML、递归组件图和 source-target 硬合同。
+4. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；Taro
+   输出“请先把 this.props 解构出来”的 renderBuild* 警告即失败，不得因进程退出码为 0 放行。
 5. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
 6. 执行 Gate C 与严格审计。
 
@@ -141,10 +161,19 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 `validation-evidence/`。Gate C 只复用命令实现、输入和输出均未变化的成功证据；失败证据、
 缺失产物和会原地更新 mapping 的 parity 检查不得复用。流水线分别记录 `analysis`、
 `target`、`artifacts` 输入组，只有实际失效的阶段重跑。
+Gate C 另生成紧凑 `validation-manifest.json` 作为首读索引；详细 stdout/stderr 与逐路径 hash
+仍留在 `validation-evidence/`。resolved interaction contract 集为空时 runtime runner 标记
+`not-applicable`，但 UI/interaction/component 三步 parity 不得省略。
 
 DevTools/真机不可用时，静态 UI 矩阵仍必须通过，interaction 保持
 `pending-runtime`，Gate C 标记 `static-only`；不得伪造 runtime pass 或未经固定样本测量的
 准确率。Build 绿色不等于语义或视觉等价。
+
+锚定浮层（PopOver/Tooltip/Menu/Dropdown）另有硬门禁：必须覆盖 `Top/Bottom/Left/Right`、
+近屏幕边缘、内容首次测量和滚动/原生导航栏坐标系；`boundingClientRect` 的 `left/top` 不得按
+Kuikly `Frame.x/y` 直接读取，fixed 浮层不得重复扣除已排除在 `windowHeight` 外的原生导航栏。
+四方向至少有固定矩形的确定性几何回归；淡入前必须完成内容测量。源端箭头/阴影/描边存在资产时
+优先复用原资产，转换器不得自行用 CSS 近似后标记 accepted-difference。
 
 ### 5. 报告
 
@@ -166,7 +195,7 @@ DevTools/真机不可用时，静态 UI 矩阵仍必须通过，interaction 保�
 该模式只减少重复扫描和构建，不放松 props/events、UI、交互、组件图或报告门禁。
 
 单组件快路径默认不启动子 agent；确需拆分时使用 `fork_turns=none`，先读
-`planning-brief.json`，每个 worker 声明输入不超过 256 KiB，并仅按分配的 `source_id` 定点查询
+`planning-brief.json`，每个 worker 声明输入不超过 64 KiB，并仅按分配的 `source_id` 定点查询
 canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件被重复加载时，视为编排异常并
 停止派发。
 
@@ -180,7 +209,7 @@ canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件�
 - Gate A/B/C、严格 audit、build evidence 或终态断言失败；
 - 目标产物/路由/递归组件图为空，loading/error settle 或白屏风险未解决；
 - UI 节点/属性/条件/文案/资产无双向证据，或目标出现无来源可见内容；
-- 任一转换页面、组件、Demo 或其本次新增依赖含 `rpx` token 或非 `px` 长度字面量；
+- 任一转换页面、组件、Demo 或其本次新增依赖含 `rpx`、非大写 `px/Px/pX` token 或非 `PX` 长度字面量；
 - 缺少 `conversion-report.md`。
 
 部分交付必须记录 `partial_reason`，不得称为完整转换。不得用 `--force` 覆盖既有页面，

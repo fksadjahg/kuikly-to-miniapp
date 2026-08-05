@@ -73,6 +73,62 @@ def run(*argv: str, cwd: Path | None = None, allow_blocked: bool = False) -> Non
         raise SystemExit(result.returncode)
 
 
+def run_checkpoint(
+    checkpoint_id: str,
+    command: list[str],
+    *,
+    inputs: list[Path],
+    outputs: list[Path],
+    evidence_path: Path,
+    allowed_exit_codes: tuple[int, ...] = (),
+):
+    """Run or reuse one internal gate checkpoint without changing eight stages."""
+    result = run_validator(
+        checkpoint_id,
+        command,
+        inputs=inputs,
+        outputs=outputs,
+        evidence_path=evidence_path,
+    )
+    if result.reused:
+        print(json.dumps({
+            "checkpoint": checkpoint_id,
+            "status": "reused",
+            "evidence": str(evidence_path),
+        }, ensure_ascii=False))
+    else:
+        if result.stdout:
+            print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end="" if result.stderr.endswith("\n") else "\n")
+    if result.returncode and result.returncode not in allowed_exit_codes:
+        raise SystemExit(result.returncode)
+    return result
+
+
+def write_gate_delta(
+    work: Path,
+    *,
+    plan: Path | None = None,
+    mapping: Path | None = None,
+    interactions: Path | None = None,
+    gate_report: Path | None = None,
+    task_graph: Path | None = None,
+) -> Path:
+    output = work / "unresolved-decisions.json"
+    command = [
+        sys.executable, str(SCRIPT_DIR / "build_gate_delta.py"), "--output", str(output),
+    ]
+    for flag, path in (
+        ("--plan", plan), ("--mapping", mapping), ("--interactions", interactions),
+        ("--gate-report", gate_report), ("--task-graph", task_graph),
+    ):
+        if path and path.is_file():
+            command.extend([flag, str(path)])
+    run(*command)
+    return output
+
+
 def execute_stage(stage: str, meta_path: Path) -> None:
     meta = read_json(meta_path)
     source = meta["source"]
@@ -99,18 +155,32 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             prepare_args.append("--accept-contract-boundaries")
         run(*prepare_args)
     elif stage == "gate-ab":
-        run(
+        checkpoint_dir = validation_evidence / "gate-ab"
+        checkpoint_state = {}
+        refine_command = [
             sys.executable, str(SCRIPT_DIR / "refine_source_analysis.py"),
             "--source-analysis", str(work / "source-analysis.json"),
             "--collector-analysis", str(work / "analysis.json"), "--output", str(analysis),
+        ]
+        refine_result = run_checkpoint(
+            "gate-ab-refine", refine_command,
+            inputs=[work / "source-analysis.json", work / "analysis.json"],
+            outputs=[analysis], evidence_path=checkpoint_dir / "refine.json",
         )
-        run(
+        checkpoint_state["refine"] = "reused" if refine_result.reused else "executed"
+        gate_a_command = [
             sys.executable, str(SCRIPT_DIR / "enforce_generation_gates.py"),
             "--stage", "analyze", "--source-analysis", str(analysis),
             "--collector-analysis", str(work / "analysis.json"),
             "--component-inventory", str(inventory), "--use-refined",
             "--report-out", str(work / "gate-a.json"),
+        ]
+        gate_a_result = run_checkpoint(
+            "gate-a", gate_a_command,
+            inputs=[analysis, work / "analysis.json", inventory],
+            outputs=[work / "gate-a.json"], evidence_path=checkpoint_dir / "gate-a.json",
         )
+        checkpoint_state["gate_a"] = "reused" if gate_a_result.reused else "executed"
         run(
             sys.executable, str(SCRIPT_DIR / "conversion_supervisor.py"),
             "plan", "--work-dir", str(work), "--target", str(target),
@@ -121,10 +191,14 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             if item.get("status") != "merged"
         ]
         if task_graph.get("should_split") and pending_tasks:
+            delta = write_gate_delta(work, task_graph=work / "task-graph.json")
+            checkpoint_state.update({"planning": "waiting-codex", "gate_b": "not-started"})
+            write_json(work / "gate-ab-checkpoints.json", checkpoint_state)
             print(json.dumps({
                 "status": "waiting-codex",
                 "reason": "Gate A passed; planning tasks must be executed and merged before Gate B",
                 "task_graph": str(work / "task-graph.json"),
+                "unresolved_decisions": str(delta),
                 "pending_tasks": [item.get("id") for item in pending_tasks],
             }, ensure_ascii=False))
             raise SystemExit(2)
@@ -139,7 +213,32 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         ]
         if meta.get("source_kind") == "page" and ui_outline.exists():
             resolve_args.extend(["--ui-outline", str(ui_outline)])
-        run(*resolve_args)
+        resolve_inputs = [
+            analysis, inventory, work / "mapping-inventory.draft.json",
+            work / "interaction-contracts.draft.json", work / "task-graph.json",
+            work / "target-decisions.draft.json",
+        ]
+        if ui_outline.exists():
+            resolve_inputs.append(ui_outline)
+        resolve_result = run_checkpoint(
+            "gate-ab-resolve", resolve_args,
+            inputs=resolve_inputs, outputs=[plan, mapping, interactions],
+            evidence_path=checkpoint_dir / "resolve.json", allowed_exit_codes=(2,),
+        )
+        checkpoint_state["resolve"] = "reused" if resolve_result.reused else "executed"
+        if resolve_result.returncode:
+            delta = write_gate_delta(
+                work, plan=plan, mapping=mapping, interactions=interactions,
+                task_graph=work / "task-graph.json",
+            )
+            checkpoint_state["gate_b"] = "not-started"
+            write_json(work / "gate-ab-checkpoints.json", checkpoint_state)
+            print(json.dumps({
+                "status": "waiting-codex",
+                "reason": "Gate B planning has unresolved decisions",
+                "unresolved_decisions": str(delta),
+            }, ensure_ascii=False))
+            raise SystemExit(2)
         gate_args = [
             sys.executable, str(SCRIPT_DIR / "enforce_generation_gates.py"),
             "--stage", "generate", "--source-analysis", str(analysis),
@@ -150,7 +249,27 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         ]
         if meta.get("source_kind") == "page" and ui_outline.exists():
             gate_args.extend(["--ui-outline", str(ui_outline)])
-        run(*gate_args)
+        gate_b_inputs = [analysis, work / "analysis.json", mapping, interactions, inventory]
+        if ui_outline.exists():
+            gate_b_inputs.append(ui_outline)
+        gate_b_result = run_checkpoint(
+            "gate-b", gate_args, inputs=gate_b_inputs,
+            outputs=[work / "gate-b.json"], evidence_path=checkpoint_dir / "gate-b.json",
+            allowed_exit_codes=(1,),
+        )
+        checkpoint_state["gate_b"] = "reused" if gate_b_result.reused else "executed"
+        delta = write_gate_delta(
+            work, plan=plan, mapping=mapping, interactions=interactions,
+            gate_report=work / "gate-b.json", task_graph=work / "task-graph.json",
+        )
+        write_json(work / "gate-ab-checkpoints.json", checkpoint_state)
+        if gate_b_result.returncode:
+            print(json.dumps({
+                "status": "waiting-codex",
+                "reason": "Gate B failed; repair only unresolved decision delta",
+                "unresolved_decisions": str(delta),
+            }, ensure_ascii=False))
+            raise SystemExit(2)
     elif stage == "implementation":
         if meta.get("mode") == "sync":
             if not (target / "index.jsx").exists() and not (target / "index.js").exists():
@@ -219,11 +338,26 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         if pre_delivery_result.returncode:
             raise SystemExit(pre_delivery_result.returncode)
     elif stage == "runtime":
-        run(
-            sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
-            "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
-            "--runtime-unavailable",
-        )
+        interaction_document = read_json(interactions)
+        required_contracts = [
+            item for item in interaction_document.get("interactions") or []
+            if isinstance(item, dict)
+            and item.get("delivery_tier", item.get("tier", "required"))
+            in {None, "required", "supporting"}
+        ]
+        if required_contracts:
+            run(
+                sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
+                "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
+                "--runtime-unavailable",
+            )
+        else:
+            write_json(work / "runtime-results.json", {
+                "schema_version": 1,
+                "status": "not-applicable",
+                "reason": "resolved interaction contract set is empty",
+                "required_contracts": 0,
+            })
     elif stage == "gate-c":
         run(
             sys.executable, str(SCRIPT_DIR / "enforce_delivery_gates.py"),
@@ -236,7 +370,9 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--runtime-results", str(work / "runtime-results.json"),
             "--target", str(target), "--compiled-target", str(compiled),
             "--validation-evidence-dir", str(validation_evidence),
-            "--report-out", str(work / "gate-c.json"), "--runtime-unavailable",
+            "--report-out", str(work / "gate-c.json"),
+            "--manifest-out", str(work / "validation-manifest.json"),
+            "--runtime-unavailable",
         )
     elif stage == "finalize":
         selected_analysis = analysis if analysis.exists() else work / "source-analysis.json"
@@ -446,11 +582,15 @@ def main() -> None:
             {"id": "gate-ab", "command": stage("gate-ab"),
              "input_groups": {"analysis": [
                  str(work / "analysis.json"), str(work / "source-analysis.json"),
-                 str(work / "component-inventory.json"), str(work / "task-graph.json"),
+                 str(work / "component-inventory.json"), str(work / "parallel"),
+                 str(work / "mapping-inventory.draft.json"),
+                 str(work / "interaction-contracts.draft.json"),
+                 str(work / "target-decisions.draft.json"), str(work / "ui-outline.json"),
              ]},
              "outputs": [
                  str(work / "gate-a.json"), str(work / "conversion-plan.json"),
-                 str(work / "gate-b.json"),
+                 str(work / "gate-b.json"), str(work / "gate-ab-checkpoints.json"),
+                 str(work / "unresolved-decisions.json"),
              ]},
             {"id": "implementation", "command": stage("implementation"),
              "input_groups": {"analysis": [str(work / "conversion-plan.json")]},
@@ -485,7 +625,7 @@ def main() -> None:
                  "target": [str(target)],
                  "artifacts": [str(compiled), str(work / "build-evidence.json")],
              },
-             "outputs": [str(work / "gate-c.json")]},
+             "outputs": [str(work / "gate-c.json"), str(work / "validation-manifest.json")]},
             {"id": "finalize", "command": stage("finalize"),
              "input_groups": {
                  "analysis": [str(analysis), str(mapping), str(work / "gate-c.json")],

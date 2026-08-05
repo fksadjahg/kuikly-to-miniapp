@@ -47,6 +47,7 @@ def sanitize(text: str) -> str:
     i = 0
     state = "code"
     quote = ""
+    block_depth = 0
     while i < len(text):
         ch = text[i]
         nxt = text[i + 1] if i + 1 < len(text) else ""
@@ -58,6 +59,7 @@ def sanitize(text: str) -> str:
             elif ch == "/" and nxt == "*":
                 out[i] = out[i + 1] = " "
                 state = "block"
+                block_depth = 1
                 i += 2
             elif ch in {'"', "'"}:
                 quote = ch
@@ -73,9 +75,15 @@ def sanitize(text: str) -> str:
                 out[i] = " "
             i += 1
         elif state == "block":
-            if ch == "*" and nxt == "/":
+            if ch == "/" and nxt == "*":
                 out[i] = out[i + 1] = " "
-                state = "code"
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                out[i] = out[i + 1] = " "
+                block_depth -= 1
+                if block_depth == 0:
+                    state = "code"
                 i += 2
             else:
                 if ch != "\n":
@@ -115,6 +123,19 @@ def matching_braces(text: str) -> tuple[dict[int, int], list[int]]:
                 unmatched.append(index)
     unmatched.extend(stack)
     return pairs, unmatched
+
+
+def balanced_parentheses(text: str) -> bool:
+    """Reject regex candidates that swallowed a later Kotlin block."""
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 def enclosing_owner(declarations: list[dict], index: int, fallback: str) -> str:
@@ -166,6 +187,9 @@ def parse_file(path: Path) -> dict:
         name = match.group("name")
         if name in NON_COMPONENT_BLOCKS:
             continue
+        args_expression = (match.group("args") or "").strip()
+        if args_expression and not balanced_parentheses(args_expression):
+            continue
         between = clean[match.start():match.end()]
         if re.search(r"\b(class|interface|object|fun|override)\b", between):
             continue
@@ -195,7 +219,7 @@ def parse_file(path: Path) -> dict:
             "body_start": open_brace,
             "body_end": brace_pairs[open_brace],
             "line": line_at(clean, match.start()),
-            "args_expression": (match.group("args") or "").strip(),
+            "args_expression": args_expression,
             "children": [],
             "parent_source_id": None,
             "attrs": [],

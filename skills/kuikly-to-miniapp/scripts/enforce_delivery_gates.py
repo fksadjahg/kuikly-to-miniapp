@@ -34,6 +34,27 @@ def build_content_hash(values: list[str], cwd: Path) -> str:
         digest.update(path.read_bytes())
     return digest.hexdigest()
 
+
+def evidence_manifest_entry(evidence: dict) -> dict:
+    return {
+        "status": "pass" if evidence.get("passed") else "fail",
+        "execution": "reused" if evidence.get("last_action") == "reused" else "executed",
+        "input_hash": evidence.get("input_hash"),
+        "output_hash": evidence.get("output_hash"),
+        "command_hash": evidence.get("command_hash"),
+        "elapsed_seconds": evidence.get("elapsed_seconds"),
+    }
+
+
+def not_applicable(reason: str) -> dict:
+    return {"status": "not-applicable", "reason": reason, "execution": "skipped"}
+
+
+def failure_diagnostic(result, limit: int = 1200) -> str:
+    if result is None or result.returncode == 0:
+        return ""
+    return (result.stdout or result.stderr).strip()[:limit]
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-analysis", required=True)
@@ -48,6 +69,7 @@ def main():
     parser.add_argument("--target", required=True)
     parser.add_argument("--compiled-target", required=True)
     parser.add_argument("--report-out", required=True)
+    parser.add_argument("--manifest-out")
     parser.add_argument(
         "--validation-evidence-dir",
         help="Hash-bound validator evidence directory; defaults beside --report-out",
@@ -69,6 +91,16 @@ def main():
     )
     evidence_dir.mkdir(parents=True, exist_ok=True)
     validator_evidence = {}
+    interaction_document = json.loads(
+        Path(args.interaction_contracts).read_text(encoding="utf-8")
+    )
+    required_interactions = [
+        item for item in interaction_document.get("interactions") or []
+        if isinstance(item, dict)
+        and item.get("delivery_tier", item.get("tier", "required"))
+        in {None, "required", "supporting"}
+    ]
+    runtime_required = bool(required_interactions)
 
     try:
         build_evidence = json.loads(Path(args.build_evidence).read_text(encoding="utf-8"))
@@ -108,6 +140,7 @@ def main():
     except (OSError, KeyError, json.JSONDecodeError) as exc:
         build_evidence = {}
         failures.append(f"build evidence is unreadable: {exc}")
+    build_check_passed = not failures
 
     pre_delivery_cmd = [
         sys.executable,
@@ -295,11 +328,15 @@ def main():
     if args.runtime_results and args.runtime_unavailable:
         try:
             pending_runtime = json.loads(Path(args.runtime_results).read_text(encoding="utf-8"))
-            if pending_runtime.get("status") != "pending-runtime":
+            expected_statuses = (
+                {"pending-runtime"} if runtime_required
+                else {"not-applicable", "pending-runtime"}
+            )
+            if pending_runtime.get("status") not in expected_statuses:
                 failures.append("runtime-unavailable requires explicit pending-runtime results")
         except (OSError, json.JSONDecodeError) as exc:
             failures.append(f"pending runtime evidence is unreadable: {exc}")
-    elif args.runtime_results:
+    elif args.runtime_results and runtime_required:
         runtime_cmd = [
             sys.executable,
             str(script_dir / "interaction_contracts.py"),
@@ -322,7 +359,7 @@ def main():
         validator_evidence["interaction_runtime"] = runtime_result.evidence
         if runtime_result.returncode:
             failures.append("runtime scenario evidence failed interaction contracts")
-    elif not args.runtime_unavailable:
+    elif not args.runtime_unavailable and runtime_required:
         failures.append("runtime scenario results are required when runtime is available")
     parity_cmd = [
         sys.executable, str(script_dir / "parity_three_step_check.py"),
@@ -348,14 +385,62 @@ def main():
         failures.append(
             "strict parity evidence failed (UI requires screenshot or passed source-target matrix)"
         )
+    manifest_checks = {
+        "build": {
+            "status": "pass" if build_check_passed else "fail",
+            "execution": "evidence-verified",
+            "source_hash": build_evidence.get("source_hash"),
+            "artifact_hash": build_evidence.get("artifact_hash"),
+        },
+    }
+    for name, evidence in validator_evidence.items():
+        if isinstance(evidence, list):
+            manifest_checks[name] = [evidence_manifest_entry(item) for item in evidence]
+        elif isinstance(evidence, dict):
+            manifest_checks[name] = evidence_manifest_entry(evidence)
+    if runtime_required:
+        if runtime_result:
+            manifest_checks["interaction_runtime"] = evidence_manifest_entry(
+                runtime_result.evidence
+            )
+        elif args.runtime_unavailable:
+            manifest_checks["interaction_runtime"] = {
+                "status": "pending-runtime",
+                "execution": "deferred",
+                "reason": "runtime environment unavailable",
+            }
+    else:
+        manifest_checks["interaction_runtime"] = not_applicable(
+            "resolved interaction contract set is empty"
+        )
+    manifest_path = (
+        Path(args.manifest_out).resolve()
+        if args.manifest_out
+        else Path(args.report_out).resolve().with_name("validation-manifest.json")
+    )
+    manifest = {
+        "schema_version": 1,
+        "policy": "Gate C evidence index; detailed evidence stays in validation-evidence/",
+        "passed": not failures,
+        "runtime_required": runtime_required,
+        "required_interaction_contracts": len(required_interactions),
+        "checks": manifest_checks,
+        "hard_failures": failures,
+    }
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+    )
+
     output = {
         "schema_version": "1.0",
         "stage": "deliver",
         "validation_scope": "static-only" if args.runtime_unavailable else "runtime-and-static",
-        "runtime_pending": bool(args.runtime_unavailable),
+        "runtime_pending": bool(args.runtime_unavailable and runtime_required),
+        "runtime_required": runtime_required,
         "passed": not failures,
         "hard_failures": failures,
-        "validator_evidence": validator_evidence,
+        "validation_manifest": str(manifest_path),
+        "validator_evidence_dir": str(evidence_dir),
         "validator_reuse": {
             "pre_delivery_source": pre_delivery_result.reused,
             "adversarial_gap": adversarial_result.reused,
@@ -369,35 +454,35 @@ def main():
         "component_coverage": coverage.get("summary"),
         "build_evidence": build_evidence,
         "pre_delivery_validation": (
-            pre_delivery_result.stdout or pre_delivery_result.stderr
-        ).strip()[:4000],
-        "adversarial_gap_validation": (
-            adversarial_result.stdout or adversarial_result.stderr
-        ).strip()[:4000],
-        "component_coverage_validation": (
-            component_result.stdout or component_result.stderr
-        ).strip()[:4000],
+            failure_diagnostic(pre_delivery_result)
+        ),
+        "adversarial_gap_validation": failure_diagnostic(adversarial_result),
+        "component_coverage_validation": failure_diagnostic(component_result),
         "compiled_wxml_validation": [
-            (item.stdout or item.stderr).strip()[:1000] for item in wxml_results
+            failure_diagnostic(item) for item in wxml_results if item.returncode
         ],
         "ui_static_matrix": ui_matrix.get("summary"),
-        "ui_source_target_validation": (
-            static_ui_result.stdout or static_ui_result.stderr
-        ).strip()[:4000],
-        "interaction_validation": (result.stdout or result.stderr).strip()[:4000],
+        "ui_source_target_validation": failure_diagnostic(static_ui_result),
+        "interaction_validation": failure_diagnostic(result),
         "runtime_scenario_validation": (
-            (runtime_result.stdout or runtime_result.stderr).strip()[:4000]
+            failure_diagnostic(runtime_result)
             if runtime_result
-            else "pending-runtime"
+            else "pending-runtime" if runtime_required else "not-applicable"
         ),
-        "parity_validation": (
-            parity_result.stdout or parity_result.stderr
-        ).strip()[:4000],
+        "parity_validation": failure_diagnostic(parity_result),
     }
     path = Path(args.report_out).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps(output, ensure_ascii=False, indent=2))
+    print(json.dumps({
+        "stage": output["stage"],
+        "passed": output["passed"],
+        "validation_scope": output["validation_scope"],
+        "runtime_required": runtime_required,
+        "hard_failures": failures,
+        "validation_manifest": str(manifest_path),
+        "validator_reuse": output["validator_reuse"],
+    }, ensure_ascii=False, indent=2))
     if failures:
         raise SystemExit(1)
 

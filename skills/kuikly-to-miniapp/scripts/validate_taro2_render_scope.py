@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject Taro 2 render helpers that leak instance fields into _createData.
+"""Reject Taro 2 render/build helpers that leak instance fields into _createData.
 
 Also rejects known compile/runtime footguns from conversion-pitfalls.md §17–20:
 - this._xxx list hacks in render*
@@ -16,8 +16,8 @@ from pathlib import Path
 
 
 METHOD_PATTERNS = (
-    re.compile(r"(?m)^\s*(render[A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{"),
-    re.compile(r"(?m)^\s*(render[A-Za-z0-9_]*)\s*\([^)]*\)\s*\{"),
+    re.compile(r"(?m)^\s*((?:render|build)[A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{"),
+    re.compile(r"(?m)^\s*((?:render|build)[A-Za-z0-9_]*)\s*\([^)]*\)\s*\{"),
 )
 INSTANCE_FIELDS = "state|props|pageStore"
 SAFE_ALIAS = re.compile(
@@ -136,6 +136,24 @@ def validate_file(path):
     text = path.read_text(encoding="utf-8")
     errors = []
     for method_name, opening, _closing, body in iter_render_methods(text):
+        # Taro 2 internally promotes JSX-returning buildFoo() methods to helpers named
+        # renderBuildFoo(). Even a local `const {...} = this.props` can still trigger
+        # the compiler warning, so build* helpers must receive render-owned values as
+        # parameters and contain no template owner access at all.
+        if method_name.startswith("build"):
+            build_access = UNSAFE_ACCESS.search(body)
+            if build_access:
+                add_error(
+                    errors,
+                    text,
+                    opening,
+                    build_access,
+                    method_name,
+                    "reads this.props/state/pageStore inside a JSX build* helper; Taro 2 "
+                    "promotes it to renderBuild* and can warn even after local destructuring — "
+                    "destructure in render() and pass plain values into the helper",
+                )
+
         store_alias = STORE_OBJECT_ALIAS.search(body)
         if store_alias:
             add_error(

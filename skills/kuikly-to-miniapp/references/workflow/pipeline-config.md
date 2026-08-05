@@ -26,6 +26,10 @@
 `implementation` 可设为 `manual: true`。目标代码不存在时，流水线以退出码 `2`
 和 `waiting-codex` 暂停；代码补齐后以同一配置恢复。不得用空命令伪造完成阶段。
 
+`gate-ab` 保持一个外部阶段，但内部使用四个 hash-bound checkpoint：`refine`、Gate A、
+`resolve`、Gate B。规划任务或 mapping 草稿变化时只重跑失效 checkpoint；不得因为
+`task-graph.json` 状态变化重新执行仍新鲜的 refine/Gate A。
+
 默认完整转换不要求使用者手写本配置。执行：
 
 ```bash
@@ -43,6 +47,9 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `task-graph.json`：复杂度指标、安全并行任务、私有输出和禁止写入边界；
 - `supervisor-state.json`：循环、标准问题签名、修复次数和下一 Codex repair task；
 - `pipeline-state.json`：仍是阶段恢复、指纹和终态事实源。
+- `gate-ab-checkpoints.json`：Gate A/B 内部 checkpoint 本轮 executed/reused 状态。
+- `unresolved-decisions.json`：Gate B 最小未决策增量，Agent 只消费其中 source IDs。
+- `validation-manifest.json`：Gate C 紧凑证据索引，详细证据仍在 `validation-evidence/`。
 
 ## 3. target_lock
 
@@ -102,6 +109,7 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 
 恢复时只复用输入 hash、命令实现和产物均未变化的成功阶段；否则从最早失效阶段重跑。
 上游阶段重新执行但 canonical 输出字节未变化时，不强制重跑输入仍相同的下游阶段。
+成功 checkpoint 只有在命令实现、全部输入、全部输出 hash 均一致时复用；失败结果永不复用。
 最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的
 `blocked`，可以结束任务。
 

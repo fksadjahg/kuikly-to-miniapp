@@ -1189,6 +1189,202 @@ CALL_SITE_SIGNAL_PATTERNS = {
 }
 
 
+def matching_brace(text, opening):
+    """Return the closing brace for a Kotlin block while ignoring quoted braces."""
+    depth = 0
+    quote = None
+    escaped = False
+    for index in range(opening, len(text)):
+        char = text[index]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+            continue
+        if char in {'"', "'"}:
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def kotlin_named_blocks(text, pattern):
+    """Collect named Kotlin declarations that own a braced body."""
+    blocks = []
+    for match in pattern.finditer(text):
+        opening = text.find("{", match.end())
+        if opening < 0:
+            continue
+        closing = matching_brace(text, opening)
+        if closing is None:
+            continue
+        blocks.append({
+            "name": match.group(1),
+            "start": match.start(),
+            "opening": opening,
+            "closing": closing,
+        })
+    return blocks
+
+
+def component_class_match(text):
+    """Return the declared ComposeView class, not an earlier Attr/model class."""
+    class_pattern = re.compile(r"\bclass\s+([A-Za-z_][A-Za-z0-9_]*)")
+    matches = list(class_pattern.finditer(text))
+    for index, match in enumerate(matches):
+        limit = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        declaration = text[match.start():limit]
+        opening = declaration.find("{")
+        header = declaration[:opening] if opening >= 0 else declaration
+        if re.search(r"\b(?:ComposeView|DeclarativeBaseView)\s*<", header):
+            return match
+    return None
+
+
+def component_builder_terms(text, class_name):
+    """Find public ViewContainer DSL names that add the selected component class."""
+    function_pattern = re.compile(
+        r"\bfun\s+(?:[A-Za-z0-9_<>,.*?\s]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    )
+    terms = []
+    for function in kotlin_named_blocks(text, function_pattern):
+        header = text[function["start"]:function["opening"]]
+        body = text[function["opening"]:function["closing"] + 1]
+        if "ViewContainer" not in header:
+            continue
+        if not re.search(rf"\baddChild\s*\(\s*{re.escape(class_name)}\s*\(", body):
+            continue
+        terms.append(function["name"])
+    return sorted(set(terms))
+
+
+def wrapper_descriptors(meta, search_terms):
+    """Find helper functions whose bodies wrap a direct component invocation."""
+    text = strip_comments(meta["text"])
+    function_pattern = re.compile(
+        r"\bfun\s+(?:[A-Za-z0-9_<>,.*?\s]+\.)?([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    )
+    owner_pattern = re.compile(r"\b(?:object|class)\s+([A-Z][A-Za-z0-9_]*)[^\n{]*")
+    owner_blocks = kotlin_named_blocks(text, owner_pattern)
+    descriptors = []
+    for function in kotlin_named_blocks(text, function_pattern):
+        body = text[function["opening"]:function["closing"] + 1]
+        matched_terms = [
+            term for term in search_terms
+            if re.search(rf"\b{re.escape(term)}\b", body)
+        ]
+        if not matched_terms:
+            continue
+        owners = [
+            owner["name"] for owner in owner_blocks
+            if owner["opening"] < function["start"] < owner["closing"]
+        ]
+        descriptors.append({
+            "function": function["name"],
+            "owners": owners[-1:],
+            "source_terms": sorted(set(matched_terms)),
+        })
+    return descriptors
+
+
+def find_indirect_wrapper_call_sites(
+    metadata,
+    project_root,
+    source_path,
+    direct_candidates,
+    search_terms,
+):
+    """Discover callers that reach a component through a one-hop public wrapper."""
+    descriptors = []
+    direct_paths = {Path(item["path"]) for item in direct_candidates}
+    for direct_path in direct_paths:
+        meta = metadata.get(direct_path)
+        if not meta:
+            continue
+        for descriptor in wrapper_descriptors(meta, search_terms):
+            descriptors.append({
+                **descriptor,
+                "package": meta.get("package") or "",
+                "wrapper_path": str(direct_path),
+            })
+    if not descriptors:
+        return []
+
+    collected = []
+    for path, meta in sorted(metadata.items(), key=lambda item: str(item[0])):
+        if path == source_path or path in direct_paths:
+            continue
+        raw_text = strip_comments(meta["text"])
+        text = re.sub(r"^\s*(?:package|import)\s+.*$", "", raw_text, flags=re.M)
+        hits = []
+        chains = []
+        first_match_start = None
+        for descriptor in descriptors:
+            function_name = descriptor["function"]
+            owner_names = descriptor["owners"]
+            matched = None
+            if owner_names:
+                visible_owners = visible_source_terms(
+                    raw_text,
+                    meta.get("package") or "",
+                    descriptor["package"],
+                    owner_names,
+                )
+                for owner in sorted(visible_owners):
+                    matched = re.search(
+                        rf"\b{re.escape(owner)}\s*\.\s*{re.escape(function_name)}\s*\(",
+                        text,
+                    )
+                    if matched:
+                        break
+            else:
+                visible_functions = visible_source_terms(
+                    raw_text,
+                    meta.get("package") or "",
+                    descriptor["package"],
+                    [function_name],
+                )
+                if function_name in visible_functions:
+                    matched = re.search(rf"\b{re.escape(function_name)}\s*\(", text)
+            if not matched:
+                continue
+            if first_match_start is None or matched.start() < first_match_start:
+                first_match_start = matched.start()
+            owner_prefix = f"{owner_names[0]}." if owner_names else ""
+            hits.append({
+                "term": f"{owner_prefix}{function_name}",
+                "line": text.count("\n", 0, matched.start()) + 1,
+            })
+            chains.append({
+                "wrapper_path": descriptor["wrapper_path"],
+                "wrapper_symbol": f"{owner_prefix}{function_name}",
+                "source_terms": descriptor["source_terms"],
+            })
+        if not hits:
+            continue
+        usage_block = call_site_usage_block(text, first_match_start or 0, hits[0]["line"])
+        score, coverage_signals = rank_call_site(path, usage_block, hits)
+        collected.append({
+            "path": str(path),
+            "relative_path": relative_path(path, project_root),
+            "category": category_for(path),
+            "hits": hits,
+            "score": score,
+            "coverage_signals": coverage_signals,
+            "evidence_excerpt": usage_block,
+            "call_depth": 2,
+            "wrapper_chain": chains,
+        })
+    return collected
+
+
 def rank_call_site(path, text, hits):
     signals = sorted(
         name for name, pattern in CALL_SITE_SIGNAL_PATTERNS.items() if pattern.search(text)
@@ -1196,9 +1392,22 @@ def rank_call_site(path, text, hits):
     lowered_parts = {part.lower() for part in path.parts}
     if lowered_parts & {"demo", "demos", "sample", "samples"}:
         signals.append("demo")
+    stem_token = re.sub(r"[^a-z0-9]", "", path.stem.lower())
+    term_tokens = []
+    for hit in hits:
+        token = re.sub(r"[^a-z0-9]", "", hit["term"].rsplit(".", 1)[-1].lower())
+        if token.endswith("view"):
+            token = token[:-4]
+        term_tokens.append(token)
+        if token.startswith("k") and len(token) > 1:
+            term_tokens.append(token[1:])
+    if "demo" in signals and any(token and token in stem_token for token in term_tokens):
+        signals.append("dedicated-demo")
     score = (len(hits) * 10) + (len(set(signals)) * 6)
     if "demo" in signals:
         score += 20
+    if "dedicated-demo" in signals:
+        score += 24
     if path.name.endswith("Page.kt"):
         score += 4
     return score, sorted(set(signals))
@@ -1289,6 +1498,7 @@ def find_call_sites(
     page_id,
     source_kind,
     source_package,
+    source_text,
     max_call_sites=30,
 ):
     search_terms = [class_name]
@@ -1296,6 +1506,8 @@ def find_call_sites(
         search_terms.append(page_id)
     if class_name.endswith("View"):
         search_terms.append(class_name[:-4])
+    if source_kind == "component":
+        search_terms.extend(component_builder_terms(source_text, class_name))
     collected = []
     for path, meta in sorted(metadata.items(), key=lambda item: str(item[0])):
         if path == source_path:
@@ -1331,7 +1543,14 @@ def find_call_sites(
                 "coverage_signals": coverage_signals,
                 "evidence_excerpt": usage_block,
             })
-    return select_representative_call_sites(collected, max_call_sites)
+    indirect = find_indirect_wrapper_call_sites(
+        metadata,
+        project_root,
+        source_path,
+        collected,
+        search_terms,
+    ) if source_kind == "component" else []
+    return select_representative_call_sites(collected + indirect, max_call_sites)
 
 
 def augment_dependency_graph(graph, project_root, source_path, asset_locations, call_sites):
@@ -1373,6 +1592,7 @@ def augment_dependency_graph(graph, project_root, source_path, asset_locations, 
                 "source_line": hit["line"],
                 "reason": "reverse call-site candidate",
                 "status": "candidate",
+                "via": call_site.get("wrapper_chain") or [],
             })
 
     for asset in asset_locations:
@@ -1545,6 +1765,12 @@ def main():
     else:
         source_kind = args.source_kind
 
+    if source_kind == "component":
+        compose_class_match = component_class_match(raw_text)
+        if not compose_class_match:
+            raise SystemExit(f"Could not find a ComposeView class in {source_path}")
+        class_match = compose_class_match
+
     if source_kind == "page" and not page_match:
         raise SystemExit(f"Could not find @Page annotation in {source_path}")
 
@@ -1658,6 +1884,7 @@ def main():
         page_id,
         source_kind,
         metadata[source_path]["package"],
+        raw_text,
         max_call_sites=call_site_limit,
     )
     dependency_graph = augment_dependency_graph(dependency_graph, project_root, source_path, asset_locations, call_sites)

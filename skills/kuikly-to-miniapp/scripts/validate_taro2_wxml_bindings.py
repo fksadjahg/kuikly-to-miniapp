@@ -14,6 +14,12 @@ RENDER_TEMPLATE_DECLARATION = re.compile(
     r'<template\s+name=["\'](render[A-Za-z0-9_]*)["\']'
 )
 SLOT_IN_ATTRIBUTE = re.compile(r"=\s*[\"'][^\"']*<slot\b", re.IGNORECASE)
+AUTO_EVENT_BINDING = re.compile(
+    r'\b(?:bind|catch)[a-z]+=["\'](anonymousFunc\d+)["\']'
+)
+TEMP_SELF_REFERENCE = re.compile(
+    r'["\'](?P<name>anonymousState__temp\d+)["\']\s*:\s*(?P=name)\b'
+)
 
 
 def has_template_invocation(text, name):
@@ -77,7 +83,38 @@ def main():
             "and call them from the rendered tree."
         )
 
-    print(f"Validated Taro 2 WXML bindings, directives, and helper reachability: {path}")
+    compiled_js = path.with_suffix(".js")
+    if compiled_js.is_file():
+        js_text = compiled_js.read_text(encoding="utf-8")
+        self_reference = TEMP_SELF_REFERENCE.search(js_text)
+        if self_reference:
+            raise SystemExit(
+                f"{compiled_js}: compiled JS reads undefined temporary value "
+                f"`{self_reference.group('name')}` while creating page data. Expand the "
+                "corresponding JSX helper/list item in the main render tree."
+            )
+
+        bound_handlers = set(AUTO_EVENT_BINDING.findall(text))
+        empty_handlers = []
+        for handler in sorted(bound_handlers):
+            empty_method = re.compile(
+                rf'["\']key["\']\s*:\s*["\']{re.escape(handler)}["\']\s*,\s*'
+                rf'["\']value["\']\s*:\s*function\s+{re.escape(handler)}\s*\([^)]*\)\s*\{{\s*\}}'
+            )
+            if empty_method.search(js_text):
+                empty_handlers.append(handler)
+        if empty_handlers:
+            raise SystemExit(
+                f"{compiled_js}: WXML-bound generated event handler(s) compile to an "
+                f"empty function: {', '.join(empty_handlers)}. Taro 2 can lose event "
+                "parameters passed through render helpers; bind stable class handlers "
+                "directly in the main JSX tree."
+            )
+
+    print(
+        "Validated Taro 2 WXML bindings, directives, helper reachability, and compiled "
+        f"JS temporary/event safety: {path}"
+    )
 
 
 if __name__ == "__main__":

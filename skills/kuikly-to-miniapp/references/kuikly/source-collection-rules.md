@@ -6,10 +6,15 @@
 
 ## 1. 强制前置顺序
 
-执行 `prepare_conversion.py`、`analyze_kuikly_page.py`、`batch_pages.py detect|sync` 或任何等价源码收集操作前，必须依次完整读取：
+执行 `prepare_conversion.py`、`analyze_kuikly_page.py`、`batch_pages.py detect|sync` 或任何等价源码收集操作前，必须依次读取：
 
-1. `references/kuikly/kuikly-framework.md`：建立 Page、ComposeView、状态、响应式闭包、生命周期、Module 和资源语义。
-2. `references/kuikly/source-collection-rules.md`：确定搜索范围、递归边界、调用方检查和覆盖率门禁。
+1. `references/workflow/risk-adaptive-pipeline.md` 和工作区 `conversion-probe.json`：确定入口已命中能力和首轮预算。
+2. `references/kuikly/kuikly-framework.md` §1–3、§14–15，以及能力计划指向的专题。
+3. 本文 §1–4：确定搜索范围、递归边界、调用方检查和覆盖率门禁。
+
+首轮收集出现截断、限制边、未解析/动态依赖、平台实现、Probe 后新能力或 Gate A blocker 时，
+必须继续读取本文相关专题并扩展对应事实切片。低风险只允许减少首轮读取和收集，不允许把 Probe
+当作能力不存在的证明，也不允许降低本文件的完成定义。
 
 若这两份文档与脚本的默认行为不同，以文档门禁为准；脚本输出只是第一轮候选集，不代表完整上下文。
 

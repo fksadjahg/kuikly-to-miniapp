@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,10 @@ from pathlib import Path
 
 
 SOURCE_SUFFIXES = (".jsx", ".js", ".tsx", ".ts")
+TARO_RENDER_SCOPE_WARNING = "请先把 this.props 解构出来才进行使用"
+WXML_CLASS_ATTRIBUTE = re.compile(r'\bclass="([^"]*)"')
+CLASS_TOKEN = re.compile(r"\b[A-Za-z_][\w-]*-[\w-]+\b")
+WXSS_CLASS_SELECTOR = re.compile(r"\.([A-Za-z_][\w-]*)")
 
 
 def write_text(path: Path, value: str) -> None:
@@ -119,10 +124,15 @@ def prepare_project(project: Path, miniapp_root: Path, entry: Path, kind: str) -
 
     target_top = relative_entry.parts[0]
     (project / "src").mkdir(parents=True, exist_ok=True)
-    (project / "src" / target_top).symlink_to(
-        source_root / target_top,
-        target_is_directory=(source_root / target_top).is_dir(),
-    )
+    target_source = source_root / target_top
+    target_stage = project / "src" / target_top
+    # Taro 2 resolves source symlinks to their host absolute path when emitting WXML.
+    # Copy this small target root so compiled templates stay under dist/weapp and the
+    # artifact/recursive-component validators inspect the paths DevTools will load.
+    if target_source.is_dir():
+        shutil.copytree(target_source, target_stage)
+    else:
+        shutil.copy2(target_source, target_stage)
     write_text(project / "src" / "app.jsx", app_source(relative_entry, kind))
     write_text(
         project / "src" / "app.scss",
@@ -146,6 +156,129 @@ def verify_artifact(base: Path) -> list[str]:
         if not artifact.is_file() or artifact.stat().st_size == 0:
             missing.append(str(artifact))
     return missing
+
+
+def taro_compile_warnings(output: str) -> list[str]:
+    """Promote Taro's non-zero-quality render-scope warning to a build blocker."""
+    return [
+        line.strip()
+        for line in output.splitlines()
+        if TARO_RENDER_SCOPE_WARNING in line
+    ]
+
+
+def wxml_classes(base: Path) -> set[str]:
+    path = Path(f"{base}.wxml")
+    if not path.is_file():
+        return set()
+    text = path.read_text(encoding="utf-8")
+    return {
+        token
+        for attribute in WXML_CLASS_ATTRIBUTE.findall(text)
+        for token in CLASS_TOKEN.findall(attribute)
+    }
+
+
+def wxss_classes(base: Path) -> set[str]:
+    path = Path(f"{base}.wxss")
+    if not path.is_file():
+        return set()
+    return set(WXSS_CLASS_SELECTOR.findall(path.read_text(encoding="utf-8")))
+
+
+def misplaced_component_styles(owner_base: Path, dependency_base: Path) -> list[str]:
+    """Find child-internal classes defined only in a parent custom component WXSS."""
+    misplaced = sorted(
+        (wxml_classes(dependency_base) & wxss_classes(owner_base))
+        - wxss_classes(dependency_base)
+    )
+    if not misplaced:
+        return []
+    return [
+        f"{dependency_base}.wxml uses classes defined only in parent custom-component "
+        f"WXSS {owner_base}.wxss: {', '.join(misplaced)}; move/import the styles into "
+        "the child component because WeChat style isolation blocks parent WXSS"
+    ]
+
+
+def component_base(output_root: Path, owner_json: Path, reference: str) -> Path | None:
+    """Resolve one local usingComponents entry to its compiled artifact base."""
+    if not reference or reference.startswith(("plugin://", "dynamicLib://", "ext://")):
+        return None
+    raw = reference.split("?", 1)[0]
+    candidate = output_root / raw.lstrip("/") if raw.startswith("/") else owner_json.parent / raw
+    if candidate.suffix in {".js", ".json", ".wxml"}:
+        candidate = candidate.with_suffix("")
+    candidate = candidate.resolve()
+    try:
+        candidate.relative_to(output_root.resolve())
+    except ValueError as exc:
+        raise ValueError(f"usingComponents path escapes build output: {reference}") from exc
+    return candidate
+
+
+def verify_component_graph(output_root: Path, entry_base: Path) -> tuple[list[dict], list[str]]:
+    """Require every reachable local component to have JS/JSON/WXML and a real parent tag."""
+    checks = []
+    failures = []
+    queue = [entry_base.resolve()]
+    visited = set()
+    while queue:
+        owner_base = queue.pop(0)
+        if owner_base in visited:
+            continue
+        visited.add(owner_base)
+        owner_json = Path(f"{owner_base}.json")
+        owner_wxml = Path(f"{owner_base}.wxml")
+        missing_owner = verify_artifact(owner_base)
+        checks.append({
+            "component": str(owner_base),
+            "artifacts_present": not missing_owner,
+            "missing": missing_owner,
+        })
+        failures.extend(missing_owner)
+        if missing_owner or not owner_json.is_file():
+            continue
+        try:
+            document = json.loads(owner_json.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            failures.append(f"unreadable component JSON {owner_json}: {exc}")
+            continue
+        wxml_text = owner_wxml.read_text(encoding="utf-8") if owner_wxml.is_file() else ""
+        for alias, reference in (document.get("usingComponents") or {}).items():
+            try:
+                dependency = component_base(output_root, owner_json, str(reference))
+            except ValueError as exc:
+                failures.append(str(exc))
+                continue
+            if dependency is None:
+                continue
+            tag_present = bool(re.search(rf"<{re.escape(str(alias))}(?:\s|/|>)", wxml_text))
+            checks.append({
+                "owner": str(owner_base),
+                "alias": str(alias),
+                "reference": str(reference),
+                "compiled_component": str(dependency),
+                "tag_present": tag_present,
+            })
+            if not tag_present:
+                failures.append(
+                    f"registered component tag <{alias}> is absent from {owner_wxml}"
+                )
+            dependency_missing = verify_artifact(dependency)
+            failures.extend(dependency_missing)
+            if not dependency_missing:
+                style_failures = misplaced_component_styles(owner_base, dependency) \
+                    if document.get("component") is True else []
+                failures.extend(style_failures)
+                checks.append({
+                    "owner": str(owner_base),
+                    "compiled_component": str(dependency),
+                    "style_scope_passed": not style_failures,
+                    "style_scope_failures": style_failures,
+                })
+                queue.append(dependency)
+    return checks, sorted(set(failures))
 
 
 def main() -> None:
@@ -193,10 +326,20 @@ def main() -> None:
             command,
             cwd=project,
             env={**os.environ, "KUIKLY_TARGET_BUILD": "1"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
             check=False,
         )
+        print(result.stdout or "", end="")
         if result.returncode:
             raise SystemExit(result.returncode)
+        scope_warnings = taro_compile_warnings(result.stdout or "")
+        if scope_warnings:
+            raise SystemExit(
+                "target build contains Taro render-scope warning(s): "
+                + "; ".join(scope_warnings)
+            )
         generated = project / "dist" / "weapp"
         if not generated.is_dir():
             raise SystemExit(f"target build did not create {generated}")
@@ -206,9 +349,9 @@ def main() -> None:
         shutil.copytree(generated, output_root)
 
     artifact_base = expected_artifact(output_root, relative_entry)
-    missing = verify_artifact(artifact_base)
+    graph_checks, missing = verify_component_graph(output_root, artifact_base)
     if missing:
-        raise SystemExit("target build artifacts missing: " + ", ".join(missing))
+        raise SystemExit("target build component graph invalid: " + ", ".join(missing))
     payload = {
         "schema_version": 1,
         "status": "passed",
@@ -218,6 +361,11 @@ def main() -> None:
         "relative_entry": relative_entry.as_posix(),
         "output_root": str(output_root),
         "compiled_entry": str(artifact_base),
+        "component_graph_checks": graph_checks,
+        "component_graph_nodes": len({
+            item.get("component") or item.get("compiled_component")
+            for item in graph_checks
+        }),
         "elapsed_seconds": round(time.monotonic() - started, 3),
     }
     if args.manifest:

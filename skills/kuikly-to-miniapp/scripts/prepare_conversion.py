@@ -14,6 +14,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from probe_conversion import build_probe
+
 
 DEFAULT_KUIKLY_ROOT = Path("/Users/tangli/Desktop/wgcode/kuikly")
 DEFAULT_MINIAPP_ROOT = Path("/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro")
@@ -329,22 +331,42 @@ def main():
     if args.source_kind != "auto" and detected_kind and args.source_kind != detected_kind:
         raise SystemExit(f"--source-kind={args.source_kind} conflicts with detected kind {detected_kind}")
 
-    default_limits = (
-        {"max_depth": 3, "max_external_depth": 1, "max_files": 40}
-        if source_kind == "component"
-        else {"max_depth": 6, "max_external_depth": 3, "max_files": 400}
-    )
-    max_depth = args.max_depth if args.max_depth is not None else default_limits["max_depth"]
-    max_external_depth = args.max_external_depth if args.max_external_depth is not None else default_limits["max_external_depth"]
-    max_files = args.max_files if args.max_files is not None else default_limits["max_files"]
-    auto_escalate = args.auto_escalate if args.auto_escalate is not None else source_kind == "page"
-
     slug = args.slug or to_slug(source.stem.removesuffix("Page").removesuffix("View"))
     work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else Path("/tmp/kuikly-to-miniapp") / slug
     work_dir.mkdir(parents=True, exist_ok=True)
     target = Path(args.target).expanduser().resolve() if args.target else None
     if target:
         ensure_under(target, miniapp_root, "Target")
+
+    # Every Page and ComposeView enters the same pipeline.  This cheap probe only
+    # selects the initial breadth; collector evidence and Gate A promote it when
+    # the source turns out to be more complex than the entry file suggests.
+    probe = build_probe(source, source_kind)
+    probe_path = work_dir / "conversion-probe.json"
+    write_json(probe_path, probe)
+    reading_plan_path = work_dir / "capability-reading-plan.json"
+    write_json(reading_plan_path, {
+        "schema_version": 1,
+        "policy": probe["policy"],
+        "source": str(source),
+        "capabilities": probe["capabilities"],
+        "risk": probe["risk"],
+        "reading_plan": probe["reading_plan"],
+        "promotion_triggers": probe["promotion_triggers"],
+    })
+    suggested = probe["initial_collection"]
+    max_depth = args.max_depth if args.max_depth is not None else suggested["max_depth"]
+    max_external_depth = (
+        args.max_external_depth
+        if args.max_external_depth is not None
+        else suggested["max_external_depth"]
+    )
+    max_files = args.max_files if args.max_files is not None else suggested["max_files"]
+    auto_escalate = (
+        args.auto_escalate
+        if args.auto_escalate is not None
+        else suggested["auto_escalate"]
+    )
 
     request = {
         "schema_version": "1.0",
@@ -369,6 +391,13 @@ def main():
             "auto_escalate": auto_escalate,
             "contract_boundaries_accepted": bool(args.accept_contract_boundaries),
             "index_cache": args.index_cache,
+        },
+        "adaptive_pipeline": {
+            "policy": probe["policy"],
+            "probe": str(probe_path),
+            "reading_plan": str(reading_plan_path),
+            "risk": probe["risk"],
+            "promotion_triggers": probe["promotion_triggers"],
         },
     }
     write_json(work_dir / "conversion-request.json", request)
@@ -484,6 +513,8 @@ def main():
     print(json.dumps({
         "work_dir": str(work_dir),
         "source_kind": source_kind,
+        "probe": str(probe_path),
+        "reading_plan": str(reading_plan_path),
         "analysis": str(analysis_path),
         "source_analysis": str(source_analysis_path),
         "kotlin_ast": str(ast_path),

@@ -7,16 +7,22 @@
 ## 1. 固定顺序
 
 1. `sync_mapping_evidence.py` 回填最终目标证据。
-2. `validate_pre_delivery.py` 检查维护性注释、ESLint、语法、import/export、组件入口、路由
-   和 Taro 2 render scope。
+2. `validate_pre_delivery.py` 先运行 `validate_taro2_source.py` 源码预检，再检查维护性注释、
+   ESLint、语法、import/export、组件入口、路由和 Taro 2 render scope。
 3. `validate_ui_source_target_matrix.py --strict` 逐节点、逐条件、逐文案/资产和逐视觉属性
    反查真实 JSX/SCSS。
 4. `targeted_taro_build.py` 在临时最小应用图中构建目标及其真实依赖闭包；只有用户明确要求
    发布/全应用回归时才额外运行完整 `build:weapp`。
-5. 校验编译 JS/JSON/WXML、递归 `usingComponents`、WXML bindings 和 source-target 硬合同。
+5. 校验编译 JS/JSON/WXML、递归 `usingComponents`、WXML bindings 和 source-target 硬合同；
+   递归校验必须从编译入口 JSON 出发，要求每个本地组件 JS/JSON/WXML 非空，且注册别名真实出现
+   在父 WXML，禁止仅校验顶层页面后声称组件图通过。
 6. 按 UI → 交互 → 组件执行三步 parity，再运行 required/supporting 对抗差集。
 7. `enforce_delivery_gates.py` 独立核对新鲜证据；`finalize_conversion_report.py --strict`
    生成最终报告。
+
+Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、hash 变化或需要诊断时才打开
+`validation-evidence/` 的详细 stdout/stderr。没有 resolved interaction contract 时 runtime runner
+写 `not-applicable`，不制造 `pending-runtime`；三步 parity 仍全部执行。
 
 任何失败先进入“检查 → 安全 fixer → 重检 → Codex 修复 → 重检”。禁止关闭规则、添加
 全局 disable、忽略目标或伪造状态。相同残留连续三轮、工具无法恢复或确需外部产品决策时，
@@ -29,14 +35,23 @@
 - 使用项目本地锁定 ESLint；默认安全 `--fix` 后无 `--fix` 重检，error/warning 均须为零。
   禁止 `npx eslint` 漂移版本。配置存在但本地 binary 缺失且锁定依赖无法恢复时阻断。
 - Babel parser 能解析全部目标 JS/JSX；相对路径与 `@/` import/re-export、默认/具名导出真实存在。
-- `validate_pre_delivery.py` 递归扫描 JS/JSX/TS/TSX/SCSS/CSS：任意 `rpx` token 立即阻断；
-  显式长度字面量只允许 `px`，拒绝 `rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`。
+- Taro 2 源码预检拒绝本地组件名与内置组件冲突、`this.props` rest 展开、文件级 ESLint disable
+  和 JSX-returning render/slot prop；视图组件也不得通过控制 API barrel 做
+  `export { default as Component }` 具名重导出，页面应直接导入视图入口，barrel 只承载常量与
+  Controller。这些问题必须在 ESLint/Babel/隔离构建前修复。
+- `validate_pre_delivery.py` 递归扫描 JS/JSX/TS/TSX/SCSS/CSS：任意 `rpx` 或非大写
+  `px/Px/pX` token 立即阻断；显式固定长度只允许大写 `PX`，拒绝
+  `rem/em/vw/vh/vmin/vmax/pt/pc/cm/mm/in/ex/ch`。大写 `PX` 用于绕过 Taro 2 pxtransform，
+  所以保持 Kuikly 源数值，不做二次放大。
   `%` 只用于有源码依据的比例布局；时间、角度和无单位 CSS 值不属于长度门禁。组件与 Demo
   同批转换时必须用重复 `--target` 把全部新增/修改目录传入，不能只扫描 Demo 或页面。
 - 新页面路由位于正确分包；新增组件入口只有默认组件导出，Controller/常量/工具拆到独立模块。
 - Taro 2 render helper 不直接读取不安全实例字段，不产生空 props、null `wx:for`、循环闭包
-  串台、Store 绑定或未调用模板。
+  串台、Store 绑定或未调用模板；JSX `build*` helper 必须由主 render 传入纯数据，构建日志出现
+  `renderBuild*` / “请先把 this.props 解构出来”即失败，不能只看退出码。
 - 编译目标的 JS/JSON/WXML 非空；递归本地组件产物完整且 WXML 校验通过。
+- 递归组件图同时核对样式作用域：子 WXML 内部 class 若只定义在父自定义组件 WXSS、子组件未
+  生成对应 WXSS，则失败；静态矩阵中写对色值但落在错误 WXSS 作用域不能算视觉通过。
 - `validate_source_target_contracts.py` 覆盖 DTO 字段、PageList/Swiper 等硬合同。
 
 `validate_pre_delivery.py` 若带多个 target/component/route，必须显式传入全部入口；不能因只扫
@@ -101,6 +116,12 @@ settle`。分别核对搜索、排序、弹层、列表入口、成功/失败/�
 - `reuse`：已打开目标实现和调用方核对 props、callbacks、副作用；
 - `composed`：页面组合实现并指向原始组件合同；
 - `degraded|unsupported|accepted-difference`：记录平台原因、可见差异和接受状态。
+  `accepted-difference` 必须包含非转换器本人的 `accepted_by`、可追踪 `acceptance_evidence`、
+  `impact` 和可执行 `target_expression`；Codex/agent/auto 自行接受无效。
+
+锚定浮层必须附固定 fixture 的几何验证，至少覆盖四方向、上下边界翻转、`left/top` rect 归一化、
+首次内容测量后再显现。DevTools 不可用时这些确定性场景仍需通过；点击按钮、关闭、重开与遮罩行为
+保持 `pending-runtime`，不得用 build 或静态矩阵代替。
 
 禁止用裸 View 替代独立组件后仍标 reuse。跨分包组件必须验证入口、递归组件图和必要
 placeholder。`parity_validation.component.missing` 必须为空或全部具有已接受说明。

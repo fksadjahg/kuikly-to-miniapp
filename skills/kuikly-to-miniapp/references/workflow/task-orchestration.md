@@ -6,8 +6,9 @@
 
 ## 启动规则
 
-完成 `prepare_conversion.py` 且 Gate A 通过后，监督器必须先区分页面、表现型组件与复杂组件。
-以下原子数量阈值只用于页面/复杂组件，不得直接套到表现型 ComposeView：
+所有 Page/ComposeView 先运行同一 Probe 和 Gate A，不预先选择“简单/复杂/页面”分支。Gate A
+通过后，监督器按 Probe 风险、实际覆盖和未决策能力组决定是否拆分。以下事实只用于证明存在
+独立工作包，不能把 AST builtin、视觉原子、touch phase 或重复 delivery atom 当成复杂度：
 
 - refined required + supporting 能力不少于 12 项；
 - 源文件和递归依赖合计不少于 8 个；
@@ -50,7 +51,7 @@ Gate A 未通过不得派发 mapping 或实现任务。Gate B 未通过不得写
 
 ## 并行规划窗口
 
-### 单组件快速路径
+### 低风险自然收敛
 
 `source_kind=component` 且无 request/route/storage/module/event bus/platform effect，源码覆盖完整，
 正向业务文件、公开合同、gesture family、入口 UI 节点和唯一 preserve 依赖均在监督器上限内时：
@@ -61,7 +62,8 @@ Gate A 未通过不得派发 mapping 或实现任务。Gate B 未通过不得写
   工作包；
 - source kind 不决定 target kind，显式 Demo page 继续按 page build/route 验证。
 
-快路径只压缩人工决策单位，不删除审计事实，不跳过 Gate A/B/C、隔离构建或报告。
+这是统一流水线在没有提升信号时的自然结果，只压缩人工决策单位，不删除审计事实，不跳过
+Gate A/B/C、隔离构建或报告。
 
 Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 个并发 worker。优先按产物边界拆分：
 
@@ -97,8 +99,15 @@ Gate A 通过后，按页面规模选择 2–4 个子任务；通常不超过 4 
 - 不得自行宣布 Gate 通过或页面完成。
 
 所有 worker 默认 `fork_turns=none`，先读监督器生成的 `planning-brief.json`。每个 worker 的共享
-声明输入不得超过 256 KiB；canonical source-analysis/mapping 只能按分配 source ID 定点查询，
+声明输入不得超过 64 KiB；canonical source-analysis/mapping 只能按分配 source ID 定点查询，
 禁止整文件注入上下文。`conversion-plan.json` 尚未生成时不得列为 planning worker 输入。
+`planning-brief.json` 超限时 Supervisor 自动把完整索引移到 `planning-feature-index.json`，brief
+只保留分类计数和有限样本；这不授权 worker 整体读取索引，只能按分配类别/source ID 定点查询。
+
+Worker 启动后 30 秒内应返回阶段 checkpoint，90 秒内应产生首个实质结果（私有产物、明确
+source_id 结论或目标 diff）。首次无进展时中断并收窄为 implementation-only/source_id-scoped
+任务；第二次无进展由主 agent 接管，不再新增规划或诊断 Agent。发现输入超限、重复读取 canonical
+整文件或基础组件被异常判为 L3/L4 时，先停止派发并修正分类器/切片。
 
 不要让多个 worker 直接编辑 `mapping-inventory.draft.json`、`interaction-contracts.json`、
 工作区审计证据或同一目标目录。worker 输出写入工作区的 `parallel/<task-id>/`；主 agent

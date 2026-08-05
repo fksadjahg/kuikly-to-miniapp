@@ -150,6 +150,38 @@ class ConversionPipelineTest(unittest.TestCase):
                 {"action-sheet", "action-sheet-badge"},
             )
 
+    def test_component_coverage_accepts_implicit_inline_builtin_with_compiled_wxml(self):
+        with tempfile.TemporaryDirectory(prefix="inline-component-coverage-") as temp_value:
+            root = Path(temp_value)
+            target = root / "target"
+            compiled = root / "compiled"
+            target.mkdir()
+            compiled.mkdir()
+            inventory = root / "inventory.json"
+            mapping = root / "mapping.json"
+            output = root / "coverage.json"
+            inventory.write_text(json.dumps({"components": [{
+                "source_id": "component.Search.Row.1",
+                "name": "Row",
+                "boundary_policy": "inline-allowed",
+            }]}), encoding="utf-8")
+            mapping.write_text(json.dumps({"mapping_inventory": []}), encoding="utf-8")
+            (target / "index.jsx").write_text(
+                "import { View } from '@tarojs/components'; export default () => <View />;",
+                encoding="utf-8",
+            )
+            (compiled / "index.wxml").write_text("<view></view>", encoding="utf-8")
+            self.run_script(
+                "compare_component_coverage.py",
+                "--inventory", inventory,
+                "--mapping", mapping,
+                "--target", target,
+                "--compiled-target", compiled,
+                "--output", output,
+                "--strict",
+            )
+            self.assertTrue(json.loads(output.read_text(encoding="utf-8"))["passed"])
+
     def test_gate_b_accepts_planned_targets_without_implementation_evidence(self):
         spec = importlib.util.spec_from_file_location(
             "component_conversion_audit",
@@ -696,7 +728,7 @@ export default class SamplePage {
                 encoding="utf-8",
             )
             (target / "index.scss").write_text(
-                ".row { height: 112px; padding: 16px 24px; }\n",
+                ".row { height: 56PX; padding: 8PX 12PX; }\n",
                 encoding="utf-8",
             )
             analysis = {
@@ -731,16 +763,18 @@ export default class SamplePage {
                         "target_file": "index.scss",
                         "target_locator": ".row",
                         "target_property": "height",
-                        "target_value": "112px",
-                        "conversion": "scaled",
+                        "target_value": "56PX",
+                        "conversion": "identity",
+                        "render_channel": "scss-uppercase-px",
                     },
                     {
                         "source_id": "visual.ui.Sample.1.padding.3",
                         "target_file": "index.scss",
                         "target_locator": ".row",
                         "target_property": "padding",
-                        "target_value": "16px 24px",
-                        "conversion": "scaled",
+                        "target_value": "8PX 12PX",
+                        "conversion": "identity",
+                        "render_channel": "scss-uppercase-px",
                     },
                 ]
             }
@@ -781,9 +815,9 @@ export default class SamplePage {
             (target / "index.jsx").write_text(
                 "<View className='row'>好友</View>\n", encoding="utf-8"
             )
-            matrix["rows"][1]["target_value"] = "56px"
+            matrix["rows"][1]["target_value"] = "112PX"
             (target / "index.scss").write_text(
-                ".row { height: 56px; padding: 16px 24px; }\n", encoding="utf-8"
+                ".row { height: 112PX; padding: 8PX 12PX; }\n", encoding="utf-8"
             )
             matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
             result = self.run_script_raw(
@@ -796,9 +830,9 @@ export default class SamplePage {
                 "--strict",
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("expected=112", result.stdout)
+            self.assertIn("expected=56", result.stdout)
 
-    def test_inline_pixel_values_preserve_px_and_reject_rpx(self):
+    def test_pixel_values_require_uppercase_px_and_reject_rpx(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-inline-unit-") as temp_value:
             temp = Path(temp_value)
             target = temp / "target"
@@ -809,7 +843,8 @@ export default class SamplePage {
                 "module.exports = { designWidth: 750 };\n", encoding="utf-8"
             )
             (target / "index.jsx").write_text(
-                "<Text style={{ width: toPx(width), fontSize: toPx(size) }}>按钮</Text>\n",
+                "const toPX = value => `${value}PX`;\n"
+                "<Text style={{ width: toPX(width), fontSize: toPX(size) }}>按钮</Text>\n",
                 encoding="utf-8",
             )
             analysis = {
@@ -830,25 +865,25 @@ export default class SamplePage {
             matrix = {"rows": [{
                 "source_id": "ui.Button.Text",
                 "target_file": "index.jsx",
-                "target_locator": "fontSize: toPx",
+                "target_locator": "fontSize: toPX",
                 "content": [{"target_expression": "按钮"}],
             }, {
                 "source_id": "visual.ui.Button.Text.fontSize",
                 "target_file": "index.jsx",
-                "target_locator": "fontSize: toPx",
-                "target_expression": "fontSize: toPx",
+                "target_locator": "fontSize: toPX",
+                "target_expression": "fontSize: toPX",
                 "target_property": "fontSize",
-                "target_value": "20px",
+                "target_value": "20PX",
                 "render_channel": "jsx-inline",
                 "source_semantic": "font-metric",
                 "conversion": "scaled",
             }, {
                 "source_id": "visual.ui.Button.Text.width",
                 "target_file": "index.jsx",
-                "target_locator": "width: toPx",
-                "target_expression": "width: toPx",
+                "target_locator": "width: toPX",
+                "target_expression": "width: toPX",
                 "target_property": "width",
-                "target_value": "40px",
+                "target_value": "40PX",
                 "render_channel": "jsx-inline",
                 "source_semantic": "geometry",
                 "conversion": "scaled",
@@ -875,12 +910,13 @@ export default class SamplePage {
                 "--output", output, "--strict",
             )
             self.assertNotEqual(failed.returncode, 0)
-            self.assertIn("requires px", failed.stdout)
+            self.assertIn("requires uppercase PX", failed.stdout)
 
-            matrix["rows"][2]["target_value"] = "40px"
+            matrix["rows"][2]["target_value"] = "40PX"
             matrix_path.write_text(json.dumps(matrix), encoding="utf-8")
             (target / "index.jsx").write_text(
-                "<Text style={{ width: toPx(width), fontSize: toPx(size) }}>按钮</Text>\n"
+                "const toPX = value => `${value}PX`;\n"
+                "<Text style={{ width: toPX(width), fontSize: toPX(size) }}>按钮</Text>\n"
                 "const legacyUnit = '20rpx';\n",
                 encoding="utf-8",
             )
@@ -892,6 +928,20 @@ export default class SamplePage {
             )
             self.assertNotEqual(forbidden.returncode, 0)
             self.assertIn("forbidden rpx literal", forbidden.stdout)
+
+            (target / "index.jsx").write_text(
+                "const toPX = value => `${value}px`;\n"
+                "<Text style={{ width: toPX(width), fontSize: toPX(size) }}>按钮</Text>\n",
+                encoding="utf-8",
+            )
+            lowercase = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertNotEqual(lowercase.returncode, 0)
+            self.assertIn("forbidden lowercase px or mixed-case pixel token", lowercase.stdout)
 
     def test_ui_matrix_can_verify_imported_component_inside_miniapp_root(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-component-matrix-") as temp_value:
@@ -912,7 +962,7 @@ export default class SamplePage {
                 "<View className='card'>卡片</View>\n", encoding="utf-8"
             )
             (component / "index.scss").write_text(
-                ".card { height: 112px; }\n", encoding="utf-8"
+                ".card { height: 56PX; }\n", encoding="utf-8"
             )
             analysis = {
                 "view_tree": {"roots": [{
@@ -933,7 +983,8 @@ export default class SamplePage {
                 "source_id": "visual.ui.Card.height",
                 "target_file": "src/package-demo/components/card/index.scss",
                 "target_locator": ".card", "target_property": "height",
-                "target_value": "112px", "conversion": "scaled",
+                "target_value": "56PX", "conversion": "identity",
+                "render_channel": "scss-uppercase-px",
             }, {
                 "source_id": "demo.host", "kind": "node",
                 "target_file": "index.jsx", "target_locator": "className='demo'",
@@ -964,6 +1015,186 @@ export default class SamplePage {
         self.assertEqual(config["subPackages"], [{
             "root": "package-demo", "pages": ["pages/button/index"],
         }])
+
+    def test_target_build_copies_target_root_instead_of_symlinking_source(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="target-build-copy-") as temp_value:
+            temp = Path(temp_value)
+            miniapp = temp / "miniapp"
+            project = temp / "project"
+            entry = miniapp / "src/package-demo/pages/button/index.jsx"
+            entry.parent.mkdir(parents=True)
+            project.mkdir()
+            entry.write_text("export default class ButtonPage {}\n", encoding="utf-8")
+
+            module.prepare_project(project, miniapp, entry, "page")
+
+            staged_root = project / "src/package-demo"
+            staged_entry = staged_root / "pages/button/index.jsx"
+            self.assertTrue(staged_root.is_dir())
+            self.assertFalse(staged_root.is_symlink())
+            self.assertEqual(staged_entry.read_text(encoding="utf-8"), entry.read_text(encoding="utf-8"))
+
+    def test_target_build_rejects_missing_reachable_component_wxml(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build_graph", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="target-build-graph-") as temp_value:
+            root = Path(temp_value)
+            page = root / "package-demo/pages/popover/index"
+            host = root / "package-demo/components/popover/host"
+            page.parent.mkdir(parents=True)
+            host.parent.mkdir(parents=True)
+            for base in (page, host):
+                Path(f"{base}.js").write_text("Component({})\n", encoding="utf-8")
+                Path(f"{base}.json").write_text("{}\n", encoding="utf-8")
+            Path(f"{page}.json").write_text(json.dumps({
+                "usingComponents": {"pop-over-host": "../../components/popover/host"},
+            }), encoding="utf-8")
+            Path(f"{page}.wxml").write_text("<pop-over-host />\n", encoding="utf-8")
+
+            checks, failures = module.verify_component_graph(root, page)
+            self.assertTrue(checks)
+            self.assertTrue(any(str(host) + ".wxml" in item for item in failures))
+
+    def test_target_build_rejects_registered_component_without_rendered_tag(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build_tag", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="target-build-tag-") as temp_value:
+            root = Path(temp_value)
+            page = root / "pages/demo/index"
+            child = root / "components/card/index"
+            page.parent.mkdir(parents=True)
+            child.parent.mkdir(parents=True)
+            for base in (page, child):
+                Path(f"{base}.js").write_text("Component({})\n", encoding="utf-8")
+                Path(f"{base}.json").write_text("{}\n", encoding="utf-8")
+                Path(f"{base}.wxml").write_text("<view />\n", encoding="utf-8")
+            Path(f"{page}.json").write_text(json.dumps({
+                "usingComponents": {"business-card": "../../components/card/index"},
+            }), encoding="utf-8")
+
+            _, failures = module.verify_component_graph(root, page)
+            self.assertTrue(any("<business-card>" in item for item in failures))
+
+    def test_target_build_rejects_child_styles_trapped_in_parent_component_wxss(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build_style_scope", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="target-build-style-scope-") as temp_value:
+            root = Path(temp_value)
+            parent = root / "components/popover/index"
+            child = root / "components/popover/content/index"
+            parent.parent.mkdir(parents=True)
+            child.parent.mkdir(parents=True)
+            for base in (parent, child):
+                Path(f"{base}.js").write_text("Component({})\n", encoding="utf-8")
+                Path(f"{base}.json").write_text(
+                    json.dumps({"component": True}), encoding="utf-8"
+                )
+            Path(f"{parent}.json").write_text(json.dumps({
+                "component": True,
+                "usingComponents": {"popover-content": "./content/index"},
+            }), encoding="utf-8")
+            Path(f"{parent}.wxml").write_text("<popover-content />\n", encoding="utf-8")
+            Path(f"{parent}.wxss").write_text(
+                ".popover-content__text{color:#fff}\n", encoding="utf-8"
+            )
+            Path(f"{child}.wxml").write_text(
+                '<view class="popover-content__text" />\n', encoding="utf-8"
+            )
+
+            _, failures = module.verify_component_graph(root, parent)
+            self.assertTrue(any("defined only in parent" in item for item in failures))
+
+            Path(f"{child}.wxss").write_text(
+                ".popover-content__text{color:#fff}\n", encoding="utf-8"
+            )
+            _, repaired_failures = module.verify_component_graph(root, parent)
+            self.assertFalse(repaired_failures)
+
+    def test_target_build_promotes_taro_render_scope_warning_to_failure(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build_warning", SCRIPTS / "targeted_taro_build.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        warning = (
+            "在形如以 render 开头的 renderBuildHeader() 类函数中，"
+            "请先把 this.props 解构出来才进行使用。"
+        )
+        self.assertEqual(module.taro_compile_warnings(warning), [warning])
+        self.assertEqual(module.taro_compile_warnings("编译成功"), [])
+
+    def test_ui_matrix_requires_product_evidence_for_accepted_difference(self):
+        with tempfile.TemporaryDirectory(prefix="accepted-difference-") as temp_value:
+            temp = Path(temp_value)
+            target = temp / "target"
+            miniapp = temp / "miniapp"
+            target.mkdir()
+            (miniapp / "config").mkdir(parents=True)
+            (miniapp / "config/index.js").write_text(
+                "module.exports = { designWidth: 750 };\n", encoding="utf-8"
+            )
+            (target / "index.jsx").write_text(
+                "const card = <View className='card' />;\n", encoding="utf-8"
+            )
+            analysis = {
+                "view_tree": {"roots": [{
+                    "id": "ui.Card", "children": [], "conditions": [],
+                    "content_inputs": [], "attr_inputs": [],
+                }]},
+                "visual_constraints": [{
+                    "id": "visual.ui.Card.borderRadius",
+                    "constraint": "borderRadius", "expression": "borderRadius(8f)",
+                }],
+            }
+            rows = [{
+                "source_id": "ui.Card", "kind": "node",
+                "target_file": "index.jsx", "target_locator": "className='card'",
+            }, {
+                "source_id": "visual.ui.Card.borderRadius",
+                "target_file": "index.jsx", "target_locator": "className='card'",
+                "target_expression": "className='card'",
+                "conversion": "accepted-difference", "rationale": "platform adaptation",
+            }]
+            analysis_path = temp / "analysis.json"
+            matrix_path = temp / "matrix.json"
+            output = temp / "output.json"
+            analysis_path.write_text(json.dumps(analysis), encoding="utf-8")
+            matrix_path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+            rejected = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+
+            rows[1].update({
+                "accepted_by": "product-owner",
+                "acceptance_evidence": "UX-123 approved comparison",
+                "impact": "rounded corner intentionally omitted on this platform",
+            })
+            matrix_path.write_text(json.dumps({"rows": rows}), encoding="utf-8")
+            accepted = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--source-analysis", analysis_path, "--matrix", matrix_path,
+                "--target", target, "--miniapp-root", miniapp,
+                "--output", output, "--strict",
+            )
+            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
 
     def test_parity_accepts_passed_static_ui_matrix_without_screenshot(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-parity-") as temp_value:
@@ -1022,7 +1253,7 @@ export default function SamplePage() {
                 encoding="utf-8",
             )
             (target / "index.scss").write_text(
-                ".row { height: 112px; }\n", encoding="utf-8"
+                ".row { height: 56PX; }\n", encoding="utf-8"
             )
             analysis = {
                 "delivery": {"features": []},
@@ -1046,7 +1277,7 @@ export default function SamplePage() {
                     "category": "visual",
                     "status": "implemented",
                     "target": "index.scss:.row height",
-                    "target_evidence": ["index.scss:.row height=112px"],
+                    "target_evidence": ["index.scss:.row height=56PX"],
                 }],
                 "parity_validation": {
                     "ui": {"status": "pass", "gaps": [], "evidence": ["source matrix"]},
@@ -1086,8 +1317,9 @@ export default function SamplePage() {
                         "target_file": "index.scss",
                         "target_locator": ".row",
                         "target_property": "height",
-                        "target_value": "112px",
-                        "conversion": "scaled",
+                        "target_value": "56PX",
+                        "conversion": "identity",
+                        "render_channel": "scss-uppercase-px",
                     },
                 ]
             }
@@ -1125,10 +1357,21 @@ export default function SamplePage() {
             )
             result = self.run_script_raw(*gate_args)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertLess(len(result.stdout), 4096)
             gate = json.loads((temp / "gate-c.json").read_text(encoding="utf-8"))
             self.assertTrue(gate["passed"])
             self.assertEqual(gate["validation_scope"], "static-only")
-            self.assertTrue(gate["runtime_pending"])
+            self.assertFalse(gate["runtime_pending"])
+            self.assertFalse(gate["runtime_required"])
+            self.assertNotIn("validator_evidence", gate)
+            self.assertIn("validator_evidence_dir", gate)
+            manifest = json.loads(
+                (temp / "validation-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                manifest["checks"]["interaction_runtime"]["status"],
+                "not-applicable",
+            )
             second = self.run_script_raw(*gate_args)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
             reused = json.loads((temp / "gate-c.json").read_text())["validator_reuse"]
@@ -1166,6 +1409,44 @@ export default function SamplePage() {
             self.assertIn("without a destructuring default", bad_result.stdout)
             good_result = self.run_script_raw("validate_taro2_render_scope.py", good)
             self.assertEqual(good_result.returncode, 0, good_result.stdout)
+
+    def test_compiled_wxml_validator_rejects_empty_generated_event_handler(self):
+        with tempfile.TemporaryDirectory(prefix="taro-empty-handler-") as temp_value:
+            temp = Path(temp_value)
+            wxml = temp / "index.wxml"
+            compiled_js = temp / "index.js"
+            wxml.write_text(
+                '<view bindtap="anonymousFunc0">打开</view>\n',
+                encoding="utf-8",
+            )
+            compiled_js.write_text(
+                '"key":"anonymousFunc0","value":function anonymousFunc0(t){}',
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_wxml_bindings.py", wxml)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("compile to an empty function", result.stdout + result.stderr)
+
+            compiled_js.write_text(
+                '"key":"anonymousFunc0","value":function anonymousFunc0(t){this.open(t)}',
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_wxml_bindings.py", wxml)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_compiled_wxml_validator_rejects_temporary_self_reference(self):
+        with tempfile.TemporaryDirectory(prefix="taro-temp-self-reference-") as temp_value:
+            temp = Path(temp_value)
+            wxml = temp / "index.wxml"
+            compiled_js = temp / "index.js"
+            wxml.write_text('<view>{{anonymousState__temp11}}</view>\n', encoding="utf-8")
+            compiled_js.write_text(
+                'Object.assign(this.__state,{"anonymousState__temp11":anonymousState__temp11})',
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_wxml_bindings.py", wxml)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("undefined temporary value", result.stdout + result.stderr)
 
     def test_render_scope_rejects_early_jsx_return_before_map(self):
         with tempfile.TemporaryDirectory(prefix="taro-null-wfor-") as temp_value:
@@ -2006,6 +2287,27 @@ class Page {
             after = self.run_script_raw("validate_taro2_render_scope.py", source)
             self.assertEqual(after.returncode, 0, after.stdout + after.stderr)
 
+    def test_taro2_render_scope_rejects_props_in_jsx_build_helper(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-build-helper-") as temp_value:
+            source = Path(temp_value) / "index.jsx"
+            source.write_text(
+                """
+class Sheet {
+  buildHeader() {
+    const { title } = this.props
+    return <View>{title}</View>
+  }
+  render() {
+    return <View>{this.buildHeader()}</View>
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_render_scope.py", source)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("promotes it to renderBuild*", result.stdout)
+
     def test_complete_pipeline_rejects_zero_exit_without_locked_target_artifacts(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-atomic-build-") as temp_value:
             temp = Path(temp_value)
@@ -2237,6 +2539,29 @@ class Page {
             names = {item["name"] for item in inventory["components"]}
             self.assertIn("Badge", names)
             self.assertNotIn("ActionSheet", names)
+
+    def test_kotlin_ast_handles_nested_kdoc_comments_and_rejects_swallowed_calls(self):
+        spec = importlib.util.spec_from_file_location(
+            "nested_kdoc_ast", SCRIPTS / "kotlin_ast_analyzer.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="nested-kdoc-") as temp_value:
+            source = Path(temp_value) / "InputSimple.kt"
+            source.write_text(
+                "/** example: textDidChange { value -> /* nested note */ } */\n"
+                "class InputSimpleView : ComposeView<Any, Any>() {\n"
+                "  override fun body(): ViewBuilder = {\n"
+                "    View { Input { attr { placeholderColor(Color(1)) } } }\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            parsed = module.parse_file(source)
+            self.assertTrue(parsed["syntax"]["balanced_braces"])
+            self.assertEqual(parsed["syntax"]["unmatched_delimiters"], [])
+            names = [item["name"] for item in parsed["component_calls"]]
+            self.assertEqual(names, ["View", "Input"])
 
     def test_receiver_prefixed_ui_nodes_keep_nested_touch_contracts(self):
         spec = importlib.util.spec_from_file_location(
@@ -2487,7 +2812,7 @@ class DemoPage {
             }), encoding="utf-8")
             self.run_script("generate_taro_from_ir.py", "--plan", plan_path)
             self.assertIn("好友", (target / "index.jsx").read_text(encoding="utf-8"))
-            self.assertIn("112px", (target / "index.scss").read_text(encoding="utf-8"))
+            self.assertIn("56PX", (target / "index.scss").read_text(encoding="utf-8"))
             matrix = json.loads((target / "ui-source-target-matrix.json").read_text())
             self.assertEqual(len(matrix["rows"]), 3)
 
@@ -2819,6 +3144,138 @@ class DemoPage {
                 {Path(item["path"]).name for item in analysis["call_sites"]},
             )
 
+    def test_component_collector_discovers_demo_through_public_wrapper(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-wrapper-call-site-") as temp_value:
+            temp = Path(temp_value)
+            component_dir = temp / "component"
+            adapter_dir = temp / "adapter"
+            demo_dir = temp / "demos"
+            component_dir.mkdir()
+            adapter_dir.mkdir()
+            demo_dir.mkdir()
+            source = component_dir / "EntryView.kt"
+            source.write_text(
+                "package component\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>()\n"
+                "class EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            (adapter_dir / "BaseVisuals.kt").write_text(
+                "package adapter\nimport component.EntryView\n"
+                "object BaseVisuals {\n"
+                "  fun showEntry() { EntryView { attr { }; event { onClick } } }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (demo_dir / "EntryDemoPage.kt").write_text(
+                "package demos\nimport adapter.BaseVisuals\n"
+                "fun demo() { BaseVisuals.showEntry() }\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            demo_candidate = next(
+                item for item in analysis["call_site_candidates"]
+                if Path(item["path"]).name == "EntryDemoPage.kt"
+            )
+            self.assertEqual(demo_candidate["call_depth"], 2)
+            self.assertEqual(
+                demo_candidate["wrapper_chain"][0]["wrapper_symbol"],
+                "BaseVisuals.showEntry",
+            )
+            self.assertTrue(demo_candidate["selected"])
+
+    def test_component_collector_uses_compose_class_and_nonmatching_dsl_builder(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-component-builder-identity-") as temp_value:
+            temp = Path(temp_value)
+            component_dir = temp / "component"
+            demo_dir = temp / "demos"
+            component_dir.mkdir()
+            demo_dir.mkdir()
+            source = component_dir / "Push.kt"
+            source.write_text(
+                "package component\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "import com.tencent.kuikly.core.base.ViewContainer\n"
+                "class PushAttr\n"
+                "class PushEvent\n"
+                "class PushView : ComposeView<PushAttr, PushEvent>()\n"
+                "fun ViewContainer<*, *>.KPush(init: PushView.() -> Unit) {\n"
+                "  addChild(PushView(), init)\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (demo_dir / "PushDemoPage.kt").write_text(
+                "package demos\nimport component.KPush\n"
+                "fun demo() { KPush { attr { }; event { onClick } } }\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(analysis["class_name"], "PushView")
+            self.assertEqual(analysis["page_id"], "PushView")
+            self.assertIn(
+                "PushDemoPage.kt",
+                {Path(item["path"]).name for item in analysis["call_sites"]},
+            )
+            demo_candidate = next(
+                item for item in analysis["call_site_candidates"]
+                if Path(item["path"]).name == "PushDemoPage.kt"
+            )
+            self.assertIn("KPush", {hit["term"] for hit in demo_candidate["hits"]})
+
+    def test_component_collector_prefers_dedicated_demo_over_incidental_demo(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-dedicated-demo-ranking-") as temp_value:
+            temp = Path(temp_value)
+            component_dir = temp / "component"
+            demo_dir = temp / "demos"
+            component_dir.mkdir()
+            demo_dir.mkdir()
+            source = component_dir / "Search.kt"
+            source.write_text(
+                "package component\nimport com.tencent.kuikly.core.base.ComposeView\n"
+                "class SearchView : ComposeView<SearchAttr, SearchEvent>()\n"
+                "class SearchAttr\nclass SearchEvent\n",
+                encoding="utf-8",
+            )
+            (demo_dir / "SearchPage.kt").write_text(
+                "package demos\nimport component.SearchView\n"
+                "fun demo() { SearchView { attr { basic = true } } }\n",
+                encoding="utf-8",
+            )
+            (demo_dir / "IconDemoPage.kt").write_text(
+                "package demos\nimport component.SearchView\n"
+                "fun demo() { SearchView { attr { }; event { onChange } } }\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            dedicated = next(
+                item for item in analysis["call_site_candidates"]
+                if Path(item["path"]).name == "SearchPage.kt"
+            )
+            self.assertIn("dedicated-demo", dedicated["coverage_signals"])
+            self.assertTrue(dedicated["selected"])
+
     def test_collector_hard_gates_context_size_and_candidate_ratio(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-collector-hard-gates-") as temp_value:
             temp = Path(temp_value)
@@ -2929,7 +3386,7 @@ class DemoPage {
                 "miss",
             )
 
-    def test_pre_delivery_rejects_non_px_token_in_source_and_style(self):
+    def test_pre_delivery_requires_uppercase_px_in_source_and_style(self):
         spec = importlib.util.spec_from_file_location(
             "validate_pre_delivery", SCRIPTS / "validate_pre_delivery.py"
         )
@@ -2943,24 +3400,151 @@ class DemoPage {
                 "// legacy rpx note\nexport default null\n", encoding="utf-8"
             )
             (target / "index.scss").write_text(
-                ".box { width: 20rpx; min-height: 100vh; margin: 1rem; }\n",
+                ".box { width: 20rpx; min-height: 100vh; margin: 1rem; "
+                "padding: 8px; border-radius: 4Px; }\n",
                 encoding="utf-8",
             )
             errors = []
             module.validate_px_only(root, [target], errors)
-            self.assertEqual(len(errors), 4)
+            self.assertEqual(len(errors), 6)
             self.assertTrue(any("100vh" in item for item in errors))
             self.assertTrue(any("1rem" in item for item in errors))
+            self.assertTrue(any("lowercase px" in item for item in errors))
+            self.assertTrue(any("mixed-case pixel token" in item for item in errors))
             (target / "index.jsx").write_text(
-                "// Kuikly geometry uses px\nexport default null\n", encoding="utf-8"
+                "// Kuikly geometry uses uppercase PX\nexport default null\n", encoding="utf-8"
             )
             (target / "index.scss").write_text(
-                ".box { width: 20px; min-height: 100%; margin: 16px; transition: left 300ms; }\n",
+                ".box { width: 20PX; min-height: 100%; margin: 16PX; transition: left 300ms; }\n",
                 encoding="utf-8",
             )
             errors = []
             module.validate_px_only(root, [target], errors)
             self.assertEqual(errors, [])
+
+    def test_probe_selects_capabilities_without_comment_or_string_false_positives(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-probe-") as temp_value:
+            temp = Path(temp_value)
+            simple = temp / "CheckboxView.kt"
+            simple.write_text(
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "// request(openPage) must not affect the probe\n"
+                "class CheckboxView : ComposeView<CheckboxAttr, CheckboxEvent>() {\n"
+                "  val note = \"acquireModule and setTimeout\"\n"
+                "  fun body() { View { onClick { event { onChange?.invoke() } } } }\n"
+                "}\nclass CheckboxAttr\nclass CheckboxEvent\n",
+                encoding="utf-8",
+            )
+            output = temp / "probe.json"
+            self.run_script("probe_conversion.py", simple, "--output", output)
+            probe = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(probe["source_kind"], "component")
+            self.assertIn("events", probe["capabilities"])
+            self.assertNotIn("request", probe["capabilities"])
+            self.assertNotIn("module_bridge", probe["capabilities"])
+            self.assertEqual(probe["initial_collection"]["max_files"], 40)
+            self.assertFalse(probe["initial_collection"]["auto_escalate"])
+
+            page = temp / "CheckoutPage.kt"
+            page.write_text(
+                "@Page(\"checkout\") class CheckoutPage {\n"
+                " fun load() { request(); openPage(); acquireModule(); launch { delay(1) } }\n"
+                " fun body() { List { Image { } } }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.run_script("probe_conversion.py", page, "--output", output)
+            complex_probe = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(complex_probe["source_kind"], "page")
+            self.assertTrue({"request", "route", "module_bridge"}.issubset(complex_probe["capabilities"]))
+            self.assertTrue(complex_probe["initial_collection"]["auto_escalate"])
+            self.assertGreater(complex_probe["risk"]["total"], probe["risk"]["total"])
+
+    def test_risk_adaptive_supervisor_ignores_repeated_visual_atoms(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-risk-plan-") as temp_value:
+            temp = Path(temp_value)
+            features = [
+                {
+                    "source_id": f"visual.Simple.{index}",
+                    "delivery_tier": "required",
+                    "category": "visual",
+                    "evidence": [{"path": "/source/SimplePage.kt"}],
+                }
+                for index in range(1000)
+            ]
+            (temp / "source-analysis.refined.json").write_text(json.dumps({
+                "identity": {"kind": "page", "source_path": "/source/SimplePage.kt"},
+                "delivery": {"features": features},
+            }), encoding="utf-8")
+            (temp / "analysis.json").write_text(json.dumps({
+                "source_kind": "page",
+                "coverage": {"entry_reachable_source_files": [{"path": "/source/SimplePage.kt"}]},
+            }), encoding="utf-8")
+            (temp / "component-inventory.json").write_text(
+                json.dumps({"components": [], "blockers": []}), encoding="utf-8"
+            )
+            (temp / "conversion-probe.json").write_text(json.dumps({
+                "policy": "unified-risk-adaptive-v1",
+                "capabilities": ["state"],
+                "risk": {"level": "low", "total": 1, "vector": {"dependency": 0}},
+            }), encoding="utf-8")
+            self.run_script(
+                "conversion_supervisor.py", "plan", "--work-dir", temp,
+                "--target", temp / "target",
+            )
+            graph = json.loads((temp / "task-graph.json").read_text(encoding="utf-8"))
+            self.assertEqual(graph["complexity"], "L1")
+            self.assertFalse(graph["should_split"])
+            self.assertEqual(graph["metrics"]["planning_basis"], "risk-adaptive-v1")
+            self.assertGreater(graph["metrics"]["raw_atom_score"], 100)
+            self.assertLess(graph["score"], 15)
+            brief = json.loads((temp / "planning-brief.json").read_text(encoding="utf-8"))
+            self.assertGreater(brief["omitted_feature_count"], 0)
+            self.assertLessEqual((temp / "planning-brief.json").stat().st_size, 64 * 1024)
+            self.assertEqual(
+                len(json.loads((temp / "planning-feature-index.json").read_text())["features"]),
+                1000,
+            )
+            generated_at = graph["generated_at"]
+            repeated = self.run_script_raw(
+                "conversion_supervisor.py", "plan", "--work-dir", temp,
+                "--target", temp / "target",
+            )
+            self.assertEqual(repeated.returncode, 0, repeated.stderr)
+            repeated_graph = json.loads((temp / "task-graph.json").read_text())
+            self.assertEqual(repeated_graph["generated_at"], generated_at)
+            self.assertLess(len(repeated.stdout), 2048)
+            self.assertNotIn("prompt", repeated.stdout)
+
+    def test_taro2_source_preflight_rejects_late_build_footguns(self):
+        with tempfile.TemporaryDirectory(prefix="taro2-preflight-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            bad.write_text(
+                "/* eslint-disable */\n"
+                "import Radio from './radio'\n"
+                "export { default as PopOverHost } from './popover-host'\n"
+                "const Demo = () => { const { value, ...rest } = this.props; "
+                "return <Radio renderContent={() => <View />} {...rest} /> }\n",
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_source.py", bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("collides with a Taro built-in", result.stderr)
+            self.assertIn("rest destructuring", result.stderr)
+            self.assertIn("file/global eslint-disable", result.stderr)
+            self.assertIn("JSX-returning render/slot prop", result.stderr)
+            self.assertIn("named API barrel is unsafe", result.stderr)
+
+            good = temp / "good.jsx"
+            good.write_text(
+                "// eslint-disable-next-line no-unused-vars -- generated adapter boundary\n"
+                "import WgRadio from './radio'\n"
+                "const Demo = ({ value }) => <WgRadio value={value}><View /></WgRadio>\n",
+                encoding="utf-8",
+            )
+            good_result = self.run_script_raw("validate_taro2_source.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stderr)
 
     def test_presentation_component_uses_single_agent_fast_path(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-component-fast-") as temp_value:
@@ -3103,10 +3687,15 @@ class DemoPage {
             meta = json.loads((work / "pipeline-meta.json").read_text())
             config = json.loads((work / "pipeline-config.json").read_text())
             build = next(item for item in config["stages"] if item["id"] == "build")
+            gate_ab = next(item for item in config["stages"] if item["id"] == "gate-ab")
+            gate_c = next(item for item in config["stages"] if item["id"] == "gate-c")
             self.assertEqual(meta["source_kind"], "component")
             self.assertEqual(meta["target_kind"], "page")
             self.assertEqual(config["target_lock"]["route"], "package-a/pages/component-demo/action-sheet/index")
             self.assertEqual(build["command"][build["command"].index("--kind") + 1], "page")
+            self.assertTrue(any(item.endswith("gate-ab-checkpoints.json") for item in gate_ab["outputs"]))
+            self.assertTrue(any(item.endswith("unresolved-decisions.json") for item in gate_ab["outputs"]))
+            self.assertTrue(any(item.endswith("validation-manifest.json") for item in gate_c["outputs"]))
 
             default_work = temp / "component-work"
             self.run_script(
@@ -3120,6 +3709,114 @@ class DemoPage {
             default_meta = json.loads((default_work / "pipeline-meta.json").read_text())
             self.assertEqual(default_meta["target_kind"], "component")
             self.assertTrue(default_meta["target"].endswith("package-a/components/action-sheet"))
+
+    def test_gate_checkpoint_reuses_only_fresh_success(self):
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "create_pipeline_config_checkpoint", SCRIPTS / "create_pipeline_config.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory(prefix="kuikly-gate-checkpoint-") as temp_value:
+            temp = Path(temp_value)
+            source = temp / "source.txt"
+            output = temp / "output.txt"
+            counter = temp / "counter.txt"
+            evidence = temp / "checkpoint.json"
+            source.write_text("v1", encoding="utf-8")
+            code = (
+                "from pathlib import Path; "
+                f"p=Path({str(counter)!r}); n=int(p.read_text())+1 if p.exists() else 1; "
+                f"p.write_text(str(n)); Path({str(output)!r}).write_text('ok')"
+            )
+            command = [sys.executable, "-c", code]
+            first = module.run_checkpoint(
+                "test-checkpoint", command, inputs=[source], outputs=[output],
+                evidence_path=evidence,
+            )
+            second = module.run_checkpoint(
+                "test-checkpoint", command, inputs=[source], outputs=[output],
+                evidence_path=evidence,
+            )
+            self.assertFalse(first.reused)
+            self.assertTrue(second.reused)
+            self.assertEqual(counter.read_text(), "1")
+            source.write_text("v2", encoding="utf-8")
+            third = module.run_checkpoint(
+                "test-checkpoint", command, inputs=[source], outputs=[output],
+                evidence_path=evidence,
+            )
+            self.assertFalse(third.reused)
+            self.assertEqual(counter.read_text(), "2")
+
+    def test_gate_delta_contains_only_unresolved_decisions(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-gate-delta-") as temp_value:
+            temp = Path(temp_value)
+            plan = temp / "plan.json"
+            mapping = temp / "mapping.json"
+            interactions = temp / "interactions.json"
+            output = temp / "delta.json"
+            plan.write_text(json.dumps({
+                "blockers": ["route.checkout: destination unresolved"],
+            }), encoding="utf-8")
+            mapping.write_text(json.dumps({
+                "mapping_inventory": [
+                    {
+                        "source_id": "state.checked", "status": "planned",
+                        "mapping_level": "direct", "target": "index.jsx",
+                        "target_contract": {"kind": "state"},
+                    },
+                    {
+                        "source_id": "route.checkout", "status": "blocked",
+                        "mapping_level": "project-adapter", "target": None,
+                        "target_contract": "unresolved",
+                    },
+                ],
+            }), encoding="utf-8")
+            interactions.write_text(json.dumps({
+                "interactions": [{
+                    "interaction_id": "checkout", "status": "blocked",
+                    "source_ids": ["route.checkout"],
+                }],
+            }), encoding="utf-8")
+            self.run_script(
+                "build_gate_delta.py", "--plan", plan, "--mapping", mapping,
+                "--interactions", interactions, "--output", output,
+            )
+            delta = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(delta["status"], "waiting-codex")
+            self.assertEqual(delta["source_ids"], ["route.checkout"])
+            self.assertNotIn("state.checked", json.dumps(delta))
+
+    def test_runtime_stage_marks_empty_contract_set_not_applicable(self):
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "create_pipeline_config_runtime", SCRIPTS / "create_pipeline_config.py"
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.pop(0)
+        with tempfile.TemporaryDirectory(prefix="kuikly-runtime-na-") as temp_value:
+            temp = Path(temp_value)
+            (temp / "interaction-contracts.resolved.json").write_text(
+                json.dumps({"interactions": []}), encoding="utf-8"
+            )
+            meta = temp / "meta.json"
+            meta.write_text(json.dumps({
+                "source": str(temp / "Source.kt"),
+                "miniapp_root": str(temp / "miniapp"),
+                "work_dir": str(temp),
+                "target": str(temp / "target"),
+                "compiled_target": str(temp / "compiled"),
+            }), encoding="utf-8")
+            module.execute_stage("runtime", meta)
+            runtime = json.loads((temp / "runtime-results.json").read_text())
+            self.assertEqual(runtime["status"], "not-applicable")
 
     def test_mapping_hash_ignores_finalize_audit_only(self):
         spec = importlib.util.spec_from_file_location(

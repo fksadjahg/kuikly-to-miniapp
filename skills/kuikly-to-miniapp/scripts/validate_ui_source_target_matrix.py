@@ -16,6 +16,7 @@ JSX_CLASS_RE = re.compile(
     r"className\s*=\s*(?:[\"'](?P<quoted>[^\"']+)[\"']|\{\s*`(?P<template>[^`]*)`\s*\})"
 )
 RPX_LITERAL_RE = re.compile(r"(?<![\w-])-?(?:\d+(?:\.\d+)?|\.\d+)\s*rpx\b", re.I)
+INVALID_PX_CASE_TOKEN_RE = re.compile(r"(?<![A-Za-z])(?!PX\b)[Pp][Xx]\b")
 
 
 def load_json(path: Path):
@@ -143,22 +144,39 @@ def validate_evidence(row, target, errors, miniapp_root=None):
 
 def validate_style(row, constraint, text, scale, tolerance, errors):
     source_id = str(row.get("source_id"))
-    conversion = str(row.get("conversion") or "scaled")
+    conversion = str(row.get("conversion") or "identity")
     if conversion in NON_EXACT:
         if not row.get("rationale"):
             errors.append(f"{source_id}: {conversion} conversion requires rationale")
+        target_expression = str(row.get("target_expression") or "")
+        if not target_expression or target_expression not in text:
+            errors.append(
+                f"{source_id}: {conversion} conversion requires executable target_expression"
+            )
+        if conversion == "accepted-difference":
+            for field in ("accepted_by", "acceptance_evidence", "impact"):
+                if not str(row.get(field) or "").strip():
+                    errors.append(
+                        f"{source_id}: accepted-difference requires explicit {field}"
+                    )
+            if str(row.get("accepted_by") or "").strip().lower() in {
+                "codex", "assistant", "agent", "auto", "automatic",
+            }:
+                errors.append(
+                    f"{source_id}: accepted-difference cannot be self-approved by the converter"
+                )
         return
     prop = str(row.get("target_property") or "")
     target_value = row.get("target_value")
     if not prop or target_value is None:
         errors.append(f"{source_id}: exact style row requires target_property and target_value")
         return
-    render_channel = str(row.get("render_channel") or "scss-postcss")
+    render_channel = str(row.get("render_channel") or "scss-uppercase-px")
     semantic = str(
         row.get("source_semantic")
         or ("font-metric" if constraint.get("constraint") == "fontSize" else "geometry")
     )
-    if render_channel == "scss-postcss":
+    if render_channel == "scss-uppercase-px":
         block = selector_block(text, str(row.get("target_locator") or ""))
         if block is None:
             errors.append(f"{source_id}: selector block not found")
@@ -203,7 +221,10 @@ def validate_style(row, constraint, text, scale, tolerance, errors):
         for index, (source_value, actual_target) in enumerate(
             zip(source_values, target_values), 1
         ):
-            preserve_source_unit = conversion == "identity" or render_channel == "jsx-inline"
+            preserve_source_unit = (
+                conversion == "identity"
+                or render_channel in {"jsx-inline", "scss-uppercase-px"}
+            )
             expected = source_value if preserve_source_unit else source_value * scale
             if not math.isclose(actual_target, expected, abs_tol=tolerance):
                 errors.append(
@@ -213,18 +234,17 @@ def validate_style(row, constraint, text, scale, tolerance, errors):
                     f"actual={actual_target:g}"
                 )
         units = re.findall(r"-?\d+(?:\.\d+)?\s*([A-Za-z%]+)", str(target_value))
-        if render_channel == "jsx-inline":
-            expected_unit = "px"
-            wrong_units = [unit for unit in units if unit != expected_unit]
-            if not units or wrong_units:
-                errors.append(
-                    f"{source_id}: jsx-inline {semantic} requires {expected_unit}; "
-                    f"target_value={target_value!r}"
-                )
+        expected_unit = "PX"
+        wrong_units = [unit for unit in units if unit != expected_unit]
+        if not units or wrong_units:
+            errors.append(
+                f"{source_id}: {render_channel} {semantic} requires uppercase {expected_unit}; "
+                f"target_value={target_value!r}"
+            )
 
 
-def validate_no_rpx_source(target, errors):
-    """转换目标源码统一写 px；禁止绕过矩阵残留任意 rpx 像素字面量。"""
+def validate_target_px_source(target, errors):
+    """转换目标源码固定长度统一写 PX；禁止 rpx 和小写 px 绕过矩阵。"""
     for path in sorted(target.rglob("*")):
         if path.suffix not in {".js", ".jsx", ".ts", ".tsx", ".css", ".scss"} or not path.is_file():
             continue
@@ -233,7 +253,13 @@ def validate_no_rpx_source(target, errors):
             line = text.count("\n", 0, match.start()) + 1
             errors.append(
                 f"target source uses forbidden rpx literal: "
-                f"{path.relative_to(target)}:{line} {match.group(0)!r}; use px"
+                f"{path.relative_to(target)}:{line} {match.group(0)!r}; use uppercase PX"
+            )
+        for match in INVALID_PX_CASE_TOKEN_RE.finditer(text):
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"target source uses forbidden lowercase px or mixed-case pixel token: "
+                f"{path.relative_to(target)}:{line} {match.group(0)!r}; use uppercase PX"
             )
 
 
@@ -250,6 +276,8 @@ def validate_reverse_target_coverage(target, matrix_rows, errors):
         text = path.read_text(encoding="utf-8")
         for match in JSX_CLASS_RE.finditer(text):
             value = match.group("quoted") or match.group("template") or ""
+            # Template expressions contain state/prop identifiers, not rendered class names.
+            value = re.sub(r"\$\{[^}]*\}", " ", value)
             for class_name in re.findall(r"[A-Za-z_][A-Za-z0-9_-]*", value):
                 if class_name in {"true", "false"}:
                     continue
@@ -348,7 +376,7 @@ def main():
         if text is not None and len(errors) == before:
             covered_constraints += 1
 
-    validate_no_rpx_source(target, errors)
+    validate_target_px_source(target, errors)
     validate_reverse_target_coverage(target, matrix_rows, errors)
 
     summary = {
