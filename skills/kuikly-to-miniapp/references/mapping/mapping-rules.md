@@ -551,6 +551,10 @@ BaseVisuals 的 `showSimpleSuccessToast/showTextDialog/showActionSheet/showModal
 跨组件边界时，布局责任必须落在实际参与父布局的节点上；不能假设子组件内部根节点样式
 会自动约束父框架中的组件宿主。源端若依赖测量、自然宽度或补偿，目标必须保留同等责任，
 不能改成与源码无关的固定估算。该规则适用于所有复合组件，不绑定某种导航或栏位结构。
+Taro/微信会在父布局与组件内部根节点之间增加自定义组件宿主，因此每个 preserve 组件还必须
+明确 `host_layout_contract`：`content-sized`、`fixed-size`、`flex-fill` 或 `absolute-overlay`。
+对应责任必须落到 `:host`、已验证的 virtual host，或父级中真实命中组件标签的布局规则；
+只给组件内部第一个 `View` 写宽高、flex 或居中，不算跨边界布局证据。
 
 源端存在明确常量或表达式时，目标端数值或布局责任不同必须写明单位换算依据、平台限制或产品接受证据。没有依据的 `36 -> 32`、`radius 6 -> 16`、父级 `alignItems(CENTER)` 改成子元素 margin 等变化属于 `partial`/`contract-mismatch`，不能以“需视觉回归”掩盖。截图用于发现隐式字体度量和平台渲染差异，不替代可从源码静态证明的几何一致性检查。
 

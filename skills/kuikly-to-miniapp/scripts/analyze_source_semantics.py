@@ -954,15 +954,27 @@ def extract_ui_and_lists(sources, functions, state_items):
                 for attr_name, attr_re in (
                     ("backgroundColor", re.compile(r"\bbackgroundColor\s*\(([^)]*)\)")),
                     ("color", re.compile(r"(?<!background)\bcolor\s*\(([^)]*)\)")),
-                    ("fontSize", re.compile(r"\bfontSize\s*\(\s*([0-9.]+)f?\s*\)")),
+                    # Geometry may be a literal, a local calculation (cellSize), or a
+                    # runtime expression (ctx.flexNode.styleWidth).  Restricting these
+                    # patterns to numeric literals made Gate A report a false-complete
+                    # visual inventory for responsive components and their demos.
+                    ("fontSize", re.compile(r"\bfontSize\s*\(([^)]*)\)")),
+                    ("lineHeight", re.compile(r"\blineHeight\s*\(([^)]*)\)")),
                     ("fontWeight", re.compile(r"\bfontWeight\s*\(([^)]*)\)")),
-                    ("borderRadius", re.compile(r"\bborderRadius\s*\(\s*([0-9.]+)f?\s*\)")),
-                    ("height", re.compile(r"\bheight\s*\(\s*([0-9.]+)f?\s*\)")),
-                    ("width", re.compile(r"\bwidth\s*\(\s*([0-9.]+)f?\s*\)")),
+                    ("borderRadius", re.compile(r"\bborderRadius\s*\(([^)]*)\)")),
+                    ("size", re.compile(r"\bsize\s*\(([^)]*)\)")),
+                    ("height", re.compile(r"\b(?:minHeight|maxHeight|height)\s*\(([^)]*)\)")),
+                    ("width", re.compile(r"\b(?:minWidth|maxWidth|width)\s*\(([^)]*)\)")),
+                    ("flex", re.compile(r"\bflex\s*\(([^)]*)\)")),
+                    ("flexDirection", re.compile(r"\bflexDirection(?:[A-Z][A-Za-z]*)?\s*\(([^)]*)\)")),
+                    ("flexWrap", re.compile(r"\bflexWrap\s*\(([^)]*)\)")),
                     ("padding", re.compile(r"\bpadding(?:Left|Right|Top|Bottom)?\s*\(([^)]*)\)")),
                     ("margin", re.compile(r"\bmargin(?:Left|Right|Top|Bottom)?\s*\(([^)]*)\)")),
-                    ("alignItems", re.compile(r"\balignItems\s*\(([^)]*)\)")),
-                    ("justifyContent", re.compile(r"\bjustifyContent\s*\(([^)]*)\)")),
+                    ("alignItems", re.compile(r"\balignItems(?:[A-Z][A-Za-z]*)?\s*\(([^)]*)\)")),
+                    ("justifyContent", re.compile(r"\bjustifyContent(?:[A-Z][A-Za-z]*)?\s*\(([^)]*)\)")),
+                    ("allCenter", re.compile(r"\ballCenter\s*\(([^)]*)\)")),
+                    ("textAlign", re.compile(r"\btextAlign(?:[A-Z][A-Za-z]*)?\s*\(([^)]*)\)")),
+                    ("lines", re.compile(r"\blines\s*\(([^)]*)\)")),
                     ("position", re.compile(r"\b(?:absolutePosition|positionAbsolute)\s*\(([^)]*)\)")),
                     ("border", re.compile(r"\bborder(?:Top|Right|Bottom|Left)?\s*\(([^)]*)\)")),
                     ("opacity", re.compile(r"\bopacity\s*\(([^)]*)\)")),

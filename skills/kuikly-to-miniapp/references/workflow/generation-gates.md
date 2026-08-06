@@ -13,8 +13,7 @@
 - `scripts/sync_mapping_evidence.py`（实现后回填 `target_evidence`）
 - `scripts/adversarial_gap_check.py`（Gate C 前对抗审）
 - `scripts/compare_component_coverage.py` / `scripts/enforce_delivery_gates.py`
-- `scripts/validate_ui_static_matrix.py`
-- `scripts/validate_ui_source_target_matrix.py`
+- `scripts/validate_ui_source_target_matrix.py`（`--draft` 生成草稿；默认模式独立反查）
 - `scripts/finalize_conversion_report.py`
 - `scripts/generate_miniapp_page.py`（默认接入门禁）
 - 页面专属 DevTools/真机 driver + `scripts/interaction_contracts.py runtime`
@@ -161,7 +160,7 @@ python3 scripts/adversarial_gap_check.py \
   --require-evidence \
   --markdown-out <target>/adversarial-gap.md
 
-python3 scripts/validate_ui_static_matrix.py \
+python3 scripts/validate_ui_source_target_matrix.py --draft \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
   --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --output <target>/ui-static-matrix.json

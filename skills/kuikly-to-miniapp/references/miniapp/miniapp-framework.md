@@ -280,6 +280,13 @@ static options = { addGlobalClass: true };
 
 回归：编译后抽查组件 options；DevTools 确认经营数据白字、销售单横排、金刚区白卡片已生效。仅 `validate_ui_source_target_matrix` 通过 ≠ 样式已作用到组件。
 
+样式作用域正确仍不等于跨组件几何正确。微信会把自定义组件宿主作为父 Flex 的直接子节点，
+组件内部第一个 `View` 的宽高、flex、margin 或居中不会自动提升到宿主。每个 preserve 组件必须
+声明并验证 `host_layout_contract`：内容/固定尺寸叶子通常由组件本地 `:host` 承接收口和
+`flex:none`；填充组件由 `:host` 承接 `flex:1`、明确宽高及 `min-width/min-height:0`；浮层宿主
+承接 position/z-index。禁止只检查内部 class。编译后需同时检查自定义组件标签和内部根节点的
+computed geometry；virtual host 只有在当前 Taro 2/微信目标版本已构建与实测时才可采用。
+
 ## 10. API、响应和异步控制流
 
 `src/service/api.js` 不是薄 `Taro.request`：它添加平台/版本参数、source-channel header、token/auth、请求频控、HTTP/业务错误处理、封禁/过期跳转，并把底层 abort 透传到 Promise。

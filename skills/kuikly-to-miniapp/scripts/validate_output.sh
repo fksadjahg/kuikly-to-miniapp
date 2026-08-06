@@ -16,11 +16,6 @@ test -f "$page_dir/index.scss"
 test -f "$page_dir/conversion-report.md"
 grep -q "$route_snippet" "$app_file"
 
-python3 "$(dirname "$0")/validate_pre_delivery.py" \
-    --miniapp-root "$miniapp_root" \
-    --target "$page_dir" \
-    --route "$package_root/pages/$page_slug/index"
-
 python3 "$(dirname "$0")/validate_taro2_render_scope.py" "$page_dir"
 
 if [[ -n "$kuikly_source" ]]; then
@@ -50,15 +45,9 @@ test -s "$compiled_page_js" || {
 python3 "$(dirname "$0")/validate_pre_delivery.py" \
     --miniapp-root "$miniapp_root" \
     --target "$page_dir" \
+    --route "$package_root/pages/$page_slug/index" \
     --compiled-entry "$package_root/pages/$page_slug/index" \
     --validate-wxml
-
-wxml_count=0
-while IFS= read -r compiled_wxml; do
-    wxml_count=$((wxml_count + 1))
-    python3 "$(dirname "$0")/validate_taro2_wxml_bindings.py" "$compiled_wxml"
-done < <(find "$compiled_page_dir" -name '*.wxml' -type f | sort)
-test "$wxml_count" -gt 0
 
 echo "Validated engineering source and compiled output for $package_root/pages/$page_slug/index"
 echo "NOTE: validate_output.sh does not validate Kuikly visual parity; Gate C still requires exhaustive ui-static-matrix.json plus independent source-target node/pixel validation, with screenshots added when runtime is available."

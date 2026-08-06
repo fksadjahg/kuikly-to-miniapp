@@ -52,6 +52,10 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 - 编译目标的 JS/JSON/WXML 非空；递归本地组件产物完整且 WXML 校验通过。
 - 递归组件图同时核对样式作用域：子 WXML 内部 class 若只定义在父自定义组件 WXSS、子组件未
   生成对应 WXSS，则失败；静态矩阵中写对色值但落在错误 WXSS 作用域不能算视觉通过。
+- 递归组件图还要核对 preserve 组件的 `host_layout_contract`。父 Flex 的直接子节点若是自定义
+  组件标签，宽高/flex/定位责任只存在于子组件内部根节点时失败；必须提供组件本地 `:host`、
+  已验证的 virtual host，或真实命中父 WXML 组件标签的等价证据。叶子组件与填充组件分别抽查
+  宿主及内部根节点的 computed geometry，不能用“内部 class 已定义”代替宿主布局验证。
 - `validate_source_target_contracts.py` 覆盖 DTO 字段、PageList/Swiper 等硬合同。
 
 `validate_pre_delivery.py` 若带多个 target/component/route，必须显式传入全部入口；不能因只扫
@@ -90,7 +94,8 @@ Gate C 标记 `static-only`，不得写成 runtime passed。
 
 ### Step 1：UI
 
-1. 从 source analysis/mapping 列出所有可见节点、状态分支、条件、文案、资产和视觉属性。
+1. 从 source analysis/mapping 列出所有可见节点、状态分支、条件、文案、资产和视觉属性；用户
+   要求组件 Demo 时，Demo 必须有独立 analysis/UI matrix，不能只作为组件的 `mounting_paths`。
 2. 生成矩阵并补齐目标文件、locator、property/value、渲染通道和换算依据。
 3. `validate_ui_source_target_matrix.py --strict` 从真实 JSX/SCSS 反查；固定值按配置中的
    design width/reference viewport 校验，动态值保留表达式证据。

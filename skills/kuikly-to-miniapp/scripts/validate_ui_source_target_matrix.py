@@ -12,6 +12,9 @@ from pathlib import Path
 
 STATIC_LENGTHS = {"height", "width", "fontSize", "borderRadius", "padding", "margin"}
 NON_EXACT = {"dynamic", "platform", "accepted-difference"}
+MAPPING_COMPLETE = {
+    "implemented", "verified", "equivalent", "accepted-difference", "done", "complete"
+}
 JSX_CLASS_RE = re.compile(
     r"className\s*=\s*(?:[\"'](?P<quoted>[^\"']+)[\"']|\{\s*`(?P<template>[^`]*)`\s*\})"
 )
@@ -41,6 +44,119 @@ def flatten_nodes(view_tree):
 def rows(document):
     value = document.get("rows") if isinstance(document, dict) else document
     return value if isinstance(value, list) else []
+
+
+def mapping_entries(document):
+    """Flatten either the canonical mapping inventory or its legacy list form."""
+    root = document.get("mapping_inventory", document)
+    if isinstance(root, list):
+        return root
+    result = []
+    if isinstance(root, dict):
+        for value in root.values():
+            if isinstance(value, list):
+                result.extend(value)
+    return result
+
+
+def structured_evidence(item):
+    for evidence in (item or {}).get("target_evidence") or []:
+        if isinstance(evidence, dict) and evidence.get("target_file"):
+            return evidence
+    return {}
+
+
+def draft_matrix(analysis, mapping, output):
+    """Create or refresh the exhaustive matrix while preserving reviewed target evidence."""
+    by_id = {str(item.get("source_id")): item for item in mapping_entries(mapping)}
+    existing = {}
+    if output.is_file():
+        old = load_json(output)
+        existing = {
+            str(row.get("source_id")): row
+            for row in rows(old)
+            if isinstance(row, dict)
+        }
+
+    matrix_rows = []
+    gaps = []
+    nodes = flatten_nodes(analysis.get("view_tree"))
+    constraints = analysis.get("visual_constraints") or []
+    for node in nodes:
+        identifier = str(node.get("id") or node.get("source_id") or "")
+        preserved = existing.get(identifier, {})
+        row = {
+            "source_id": identifier,
+            "kind": "node",
+            "source_component": node.get("component"),
+            "source_parent": node.get("parent"),
+            "source_location": node.get("source_location"),
+            "source_conditions": node.get("conditions") or [],
+            "source_content": node.get("content_inputs") or [],
+            "source_attrs": node.get("attr_inputs") or [],
+            "target_file": preserved.get("target_file", ""),
+            "target_locator": preserved.get("target_locator", ""),
+            "conditions": preserved.get("conditions", []),
+            "content": preserved.get("content", []),
+            "attrs": preserved.get("attrs", []),
+        }
+        complete = bool(row["target_file"] and row["target_locator"])
+        complete = complete and len(row["conditions"]) >= len(row["source_conditions"])
+        complete = complete and len(row["content"]) >= len(row["source_content"])
+        complete = complete and len(row["attrs"]) >= len(row["source_attrs"])
+        row["planned_complete"] = complete
+        if not complete:
+            gaps.append(identifier)
+        matrix_rows.append(row)
+
+    for constraint in constraints:
+        identifier = str(constraint.get("source_id") or constraint.get("id") or "")
+        item = by_id.get(identifier)
+        preserved = existing.get(identifier, {})
+        evidence = structured_evidence(item)
+        row = {
+            "source_id": identifier,
+            "kind": "visual",
+            "ui_node": constraint.get("ui_node"),
+            "constraint": constraint.get("constraint"),
+            "source_expression": constraint.get("expression"),
+            "source_evidence": constraint.get("evidence") or [],
+            "target_file": preserved.get("target_file", evidence.get("target_file", "")),
+            "target_locator": preserved.get(
+                "target_locator", evidence.get("target_locator", "")
+            ),
+            "target_property": preserved.get(
+                "target_property", evidence.get("target_property", "")
+            ),
+            "target_value": preserved.get("target_value", evidence.get("target_value", "")),
+            "conversion": preserved.get("conversion", evidence.get("conversion", "identity")),
+            "rationale": preserved.get("rationale", evidence.get("rationale", "")),
+            "mapping_status": (item or {}).get("status", "missing"),
+        }
+        compose_presence = constraint.get("constraint") == "compose-view-presence"
+        complete = bool(row["target_file"] and row["target_locator"])
+        if not compose_presence:
+            complete = complete and bool(row["target_property"] and row["target_value"])
+        if row["conversion"] in NON_EXACT:
+            complete = complete and bool(row["rationale"])
+        row["planned_complete"] = complete
+        if not complete or not item or item.get("status") not in MAPPING_COMPLETE:
+            gaps.append(identifier)
+        matrix_rows.append(row)
+
+    summary = {
+        "ui_nodes": len(nodes),
+        "visual_constraints": len(constraints),
+        "rows": len(matrix_rows),
+        "planned_complete": len(matrix_rows) - len(gaps),
+    }
+    return {
+        "schema_version": "2.0-source-target-pixel-contract",
+        "summary": summary,
+        "rows": matrix_rows,
+        "gaps": gaps,
+        "passed": bool(matrix_rows) and not gaps,
+    }
 
 
 def first_number(value):
@@ -293,8 +409,10 @@ def main():
         description="Require source-backed target evidence for every UI node and visual fact"
     )
     parser.add_argument("--source-analysis", required=True)
-    parser.add_argument("--matrix", required=True)
-    parser.add_argument("--target", required=True)
+    parser.add_argument("--draft", action="store_true", help="create/refresh the matrix")
+    parser.add_argument("--mapping", help="resolved mapping inventory used by --draft")
+    parser.add_argument("--matrix", help="matrix to validate")
+    parser.add_argument("--target", help="target source directory to validate")
     parser.add_argument("--output", required=True)
     parser.add_argument("--miniapp-root")
     parser.add_argument("--design-width", type=float)
@@ -304,6 +422,26 @@ def main():
     args = parser.parse_args()
 
     analysis = load_json(Path(args.source_analysis).resolve())
+    output = Path(args.output).resolve()
+    if args.draft:
+        if not args.mapping:
+            parser.error("--draft requires --mapping")
+        result = draft_matrix(
+            analysis,
+            load_json(Path(args.mapping).resolve()),
+            output,
+        )
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        )
+        print(json.dumps({"output": str(output), **result["summary"]}, ensure_ascii=False))
+        if args.strict and not result["passed"]:
+            raise SystemExit(1)
+        return
+    for required in ("matrix", "target"):
+        if not getattr(args, required):
+            parser.error(f"validation requires --{required.replace('_', '-')}")
     matrix_path = Path(args.matrix).resolve()
     matrix = load_json(matrix_path)
     target = Path(args.target).resolve()
@@ -404,7 +542,6 @@ def main():
         "passed": bool(nodes) and bool(constraints) and not errors,
         "evidence_mode": "source-target-static",
     }
-    output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, ensure_ascii=False, indent=2))

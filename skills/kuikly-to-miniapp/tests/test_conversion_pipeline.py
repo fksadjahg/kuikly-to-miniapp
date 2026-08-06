@@ -713,6 +713,62 @@ export default class SamplePage {
                 gate["hard_failures"],
             )
 
+    def test_ui_matrix_draft_and_validation_share_one_entry(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-ui-draft-") as temp_value:
+            temp = Path(temp_value)
+            analysis = {
+                "view_tree": {"roots": [{
+                    "id": "ui.Sample.1",
+                    "component": "Text",
+                    "children": [],
+                    "conditions": [],
+                    "content_inputs": [{"kind": "text", "expression": "好友"}],
+                }]},
+                "visual_constraints": [{
+                    "id": "visual.ui.Sample.1.height",
+                    "ui_node": "ui.Sample.1",
+                    "constraint": "height",
+                    "expression": "height(56f)",
+                }],
+            }
+            mapping = {"mapping_inventory": [{
+                "source_id": "visual.ui.Sample.1.height",
+                "status": "implemented",
+                "target_evidence": [{
+                    "target_file": "index.scss",
+                    "target_locator": ".row",
+                    "target_property": "height",
+                    "target_value": "56PX",
+                    "conversion": "identity",
+                }],
+            }]}
+            analysis_path = temp / "analysis.json"
+            mapping_path = temp / "mapping.json"
+            matrix_path = temp / "matrix.json"
+            analysis_path.write_text(json.dumps(analysis), encoding="utf-8")
+            mapping_path.write_text(json.dumps(mapping), encoding="utf-8")
+            matrix_path.write_text(json.dumps({"rows": [{
+                "source_id": "ui.Sample.1",
+                "target_file": "index.jsx",
+                "target_locator": "className='row'",
+                "content": [{"target_expression": "好友"}],
+            }]}), encoding="utf-8")
+
+            result = self.run_script_raw(
+                "validate_ui_source_target_matrix.py",
+                "--draft",
+                "--source-analysis", analysis_path,
+                "--mapping", mapping_path,
+                "--output", matrix_path,
+                "--strict",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            self.assertTrue(matrix["passed"])
+            self.assertEqual(matrix["summary"]["rows"], 2)
+            self.assertEqual(matrix["rows"][0]["target_file"], "index.jsx")
+            self.assertEqual(matrix["rows"][1]["target_value"], "56PX")
+
     def test_static_ui_matrix_checks_nodes_content_and_pixel_scale(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-ui-matrix-") as temp_value:
             temp = Path(temp_value)
@@ -2697,6 +2753,64 @@ class DemoPage {
         methods = module.collect_public_methods(functions)
         self.assertEqual(len(methods), len({item["id"] for item in methods}))
         self.assertTrue(all(".line_" in item["id"] for item in methods))
+
+    def test_semantic_analyzer_keeps_expression_geometry_and_layout_helpers(self):
+        spec = importlib.util.spec_from_file_location(
+            "source_semantics_visual_geometry", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        text = """
+class IconDemoPage {
+  fun body() {
+    View {
+      attr {
+        width(cellSize)
+        height(ctx.pageData.pageViewHeight)
+        size(ctx.flexNode.styleWidth, ctx.flexNode.styleHeight)
+        flex(6f)
+        flexDirectionColumn()
+        flexWrap(FlexWrap.WRAP)
+        alignItemsCenter()
+        justifyContentSpaceBetween()
+        allCenter()
+      }
+      Text {
+        attr {
+          fontSize(labelSize)
+          lineHeight(labelLineHeight)
+          textAlignCenter()
+          lines(2)
+        }
+      }
+    }
+  }
+}
+"""
+        source = {"path": Path("/tmp/IconDemoPage.kt"), "text": text}
+        _, _, _, _, visual_constraints = module.extract_ui_and_lists(
+            [source], [], []
+        )
+        constraints = {item["constraint"] for item in visual_constraints}
+        self.assertTrue({
+            "width",
+            "height",
+            "size",
+            "flex",
+            "flexDirection",
+            "flexWrap",
+            "alignItems",
+            "justifyContent",
+            "allCenter",
+            "fontSize",
+            "lineHeight",
+            "textAlign",
+            "lines",
+        }.issubset(constraints))
+        expressions = {item["expression"] for item in visual_constraints}
+        self.assertIn("width(cellSize)", expressions)
+        self.assertIn("height(ctx.pageData.pageViewHeight)", expressions)
+        self.assertIn("fontSize(labelSize)", expressions)
 
     def test_gate_i2_rejects_placeholder_shell_contract(self):
         spec = importlib.util.spec_from_file_location(

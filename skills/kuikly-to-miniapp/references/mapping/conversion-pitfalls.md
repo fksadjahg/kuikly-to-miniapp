@@ -607,10 +607,10 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：`screenshot required`、`prose-only static review`、`ui-static-matrix passed` 但没有 selector/property/value。
 - 共性根因：旧矩阵只检查 mapping 状态和任意 evidence，不读取目标 JSX/SCSS；旧 parity 又把截图 marker 当唯一可信 UI 证据。两边都没有建立源节点/属性到目标源码声明的可执行合同。
 - 错误过程：build 通过 → evidence 写“SCSS reviewed”或等待截图 → 没有逐节点反查 → 宣称完成或无法继续。
-- 正确过程：Analyzer 为每个 UI 节点记录父子、调用点 attr、条件、内容输入，并将每个视觉属性拆成独立约束；`validate_ui_static_matrix.py` 自动生成矩阵草稿；代理补目标定位；`validate_ui_source_target_matrix.py` 从真实 JSX/SCSS 反查，并按 `designWidth/referenceViewport` 校验固定尺寸，同时反向检查目标每个可见 class 是否有源 UI 行。截图可用时作为平台渲染增量证据，不可用时由通过的静态矩阵替代 UI runtime 证据。
+- 正确过程：Analyzer 为每个 UI 节点记录父子、调用点 attr、条件、内容输入，并将每个视觉属性拆成独立约束；`validate_ui_source_target_matrix.py --draft` 自动生成矩阵草稿；代理补目标定位后，同一脚本在默认模式从真实 JSX/SCSS 反查，并按 `designWidth/referenceViewport` 校验固定尺寸，同时反向检查目标每个可见 class 是否有源 UI 行。截图可用时作为平台渲染增量证据，不可用时由通过的静态矩阵替代 UI runtime 证据。
 - 可自动校验：Gate C 无条件独立运行 `validate_ui_source_target_matrix.py --strict`；源→目标缺节点和目标→源多节点都会失败；`parity_three_step_check.py` 只接受截图或 `evidence_mode=source-target-static` 且通过的验证产物，拒绝文字自评。
 - 人工验证：抽查矩阵任一行，必须能从源文件位置追到目标文件、节点/选择器、属性和值；修改 `56PX` 为 `112PX` 后门禁必须失败。
-- 关联专章/脚本：`source-analysis-rules.md` §7.1、`mapping-rules.md` §7.2.1、`validate_ui_static_matrix.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py`。
+- 关联专章/脚本：`source-analysis-rules.md` §7.1、`mapping-rules.md` §7.2.1、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py`。
 
 ## 29. Taro 2 render helper 条件返回使 wx:for 数据源变成 null
 
@@ -681,7 +681,7 @@ handleHeaderEntranceTap = (e) => {
 - 共性根因：mapping 阶段只抄了「模块名 + 子节点树」，未把每个组件 `body()` 顶部根 `View` 的 `padding/height/justifyContent` 与标题 `Text` 的 `fontSize/fontWeight/color/lineHeight` 写进该组件的几何合同；实现阶段为省事抽了一组泛化 card/title 类直接套用，导致源端逐组件几何被一套共用样式抹平。属 §7.2.1 几何约束映射未按组件粒度落地 + §13 自创源端没有的可见 UI（多出的 margin/字号）。
 - 错误过程：所有模块根节点套 `.workbench-module-card` + 标题套 `.workbench-module-title`（32px/600/24px margin）。
 - 正确过程：每个组件按源 `body()` 自带几何独立落 SCSS，所有固定像素字面量写大写 `PX`；标题、标题行、padding、计数与标签分别保留自己的源端责任，不引入跨模块共用 card/title 类。
-- 可自动校验：扩展 `validate_ui_static_matrix.py` / `validate_ui_source_target_matrix.py`，对每个组件断言「目标根节点不引用泛化 module-card/module-title 类，且标题 fontSize/fontWeight 与源 `body()` 一致」。
+- 可自动校验：扩展 `validate_ui_source_target_matrix.py` 的草稿/反查两种模式，对每个组件断言「目标根节点不引用泛化 module-card/module-title 类，且标题 fontSize/fontWeight 与源 `body()` 一致」。
 - 人工验证：源截图与目标截图逐模块对比标题字号、字重、上下留白。
 - 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1（几何约束）、§7.4 规则 C（不自创源端没有的可见 UI）、§13；`references/validation/conversion-audit.md`。
 
@@ -703,8 +703,8 @@ handleHeaderEntranceTap = (e) => {
 - 流水线断点：组件调用点收集 → Gate A 事实范围 → Gate B/C 差集。
 - 报错/日志关键词：通常无编译错误；`call_site_candidate_count=1`、只选中 `BaseVisuals.kt`、缺少 `*DemoPage.kt`、Demo 场景数不一致。
 - 共性根因：Collector 只反向搜索组件类/builder 的直接调用；真实页面通过 `BaseVisuals.showXxx()` 等公开 wrapper 二次调用，Demo 只 import wrapper，不直接 import 组件，因此没有形成 `called-by` 事实边。后续门禁只能证明错误的窄范围完整。
-- 正确过程：直接调用点若包含公开 helper/wrapper，继续做一次有界反向搜索，记录 `caller → wrapper → component` 链；Demo 信号参与代表调用点排序。若用户要求 Demo 页面，Demo Page 必须作为独立页面事实源逐场景映射，不能根据组件 Attr/Event 自行合成近似 Demo。
-- 可自动校验：`analyze_kuikly_page.py` 输出 `call_depth=2` 与 `wrapper_chain`；回归测试要求 wrapper 间接调用的 `*DemoPage.kt` 进入候选并被选中。
+- 正确过程：直接调用点若包含公开 helper/wrapper，继续做一次有界反向搜索，记录 `caller → wrapper → component` 链；Demo 信号参与代表调用点排序。若用户要求 Demo 页面，Demo Page 必须作为独立页面事实源逐场景、逐几何映射，不能根据组件 Attr/Event 自行合成近似 Demo。`mounting_paths` 中出现 Demo 只证明发现了调用关系，不证明 Demo 的 UI 树和视觉约束已进入事实源。
+- 可自动校验：`analyze_kuikly_page.py` 输出 `call_depth=2` 与 `wrapper_chain`；回归测试要求 wrapper 间接调用的 `*DemoPage.kt` 进入候选并被选中。用户要求 Demo 时，还必须有独立 Demo analysis/UI matrix，且其中包含 Demo 自身的动态尺寸、flex、对齐、文字行高与截断约束。
 - 人工验证：比较源/目标 Demo 的分区、按钮数量、按钮文案、每个调用配置和依赖组件，差集必须为空。
 - 关联脚本：`scripts/analyze_kuikly_page.py`、`tests/test_conversion_pipeline.py`、Gate A/B/C。
 
@@ -730,7 +730,19 @@ handleHeaderEntranceTap = (e) => {
 - 人工验证：在同一锚点依次点击 Top/Bottom/Left/Right，逐一确认箭头指向、内容可见、关闭后可重开；再把锚点移动到边缘并滚动验证。
 - 关联专章/脚本：`mapping-rules.md` overlay family、`delivery-validation.md`、`scripts/targeted_taro_build.py`、`scripts/validate_ui_source_target_matrix.py`。
 
-## 39. 新问题记录模板
+## 39. 自定义组件宿主未承接源根节点布局，内容偏移或整页缩顶
+
+- 现象：源码父容器已经 `allCenter()` / `alignItemsCenter()`，目标 SCSS 也有同名居中规则，但叶子图标与下方文字不在同一中轴；或只有某个 Result 规格整体贴顶、flex 比例失效。编译、WXML 和 class 检查均可通过。
+- 流水线断点：视觉约束收集 → 跨组件 mapping → 编译产物几何门禁。
+- 报错/日志关键词：通常无错误；编译 WXML 中出现 `<kuikly-icon>`、`<result-60>` 等额外自定义组件标签，而宽高/flex/居中只存在于组件内部第一个 `view`。
+- 共性根因：Kuikly `ComposeView` 的根节点直接参加父级 Flex；Taro/微信在父级与内部根节点之间增加组件宿主。父级实际布局的是宿主，内部根节点的 `width/height/flex` 不会反向给宿主建立同等几何合同。分析器若又漏掉 `width(cellSize)`、`flex(6f)`、`allCenter()` 等表达式/组合方法，Gate A 会在事实清单不完整时误报 complete。
+- 错误过程：只验证 Demo cell 有 `align-items:center`，或只给组件内部 `.root` 写 `flex:1` / 固定尺寸；看到 build 成功就认为父子布局等价。
+- 正确过程：为 preserve 组件声明 `host_layout_contract`。固定/内容型叶子组件用组件本地 `:host` 承接收口、`flex:none` 和必要的居中；填充型组件由 `:host` 承接 `display:flex; flex:1; min-height:0` 等源根责任；绝对浮层承接定位和层级。只有经过目标版本验证时才使用 virtual host。Demo 仍要作为独立页面核对 cell 尺寸、文字宽度/行高和组件宿主。
+- 可自动校验：源码分析必须收集表达式宽高、`size/flex/flexDirection/flexWrap/allCenter/alignItemsXxx/justifyContentXxx/textAlignXxx`；编译组件图对每个 preserve 边界核对 `host_layout_contract` 与 `:host`/virtualHost/父组件标签规则证据，缺一即失败。
+- 人工验证：DevTools 选中自定义组件标签与内部根节点，分别查看 computed width/height/flex；同视口叠图比较中心轴、上下留白和文字基线。
+- 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1、`references/miniapp/miniapp-framework.md` §9.1、`scripts/analyze_source_semantics.py`、`scripts/targeted_taro_build.py`。
+
+## 40. 新问题记录模板
 
 后续新增问题按这个格式追加。**必须先抽象共性根因**（漏源码条件 / 自创无源 UI / VM 有数据但 View 不渲染却凭空捏造 / 合同空臆造 / 分级漏 required / 交互契约降档为静态平铺 / 共用泛化样式覆盖源端逐组件几何 / 项目 adapter 调用契约缺失（如 navigateToPage 误传完整路径） / Taro2 编译作用域 / UI 树扁平 / DTO 字段臆造 等），禁止把单页产品句写成 Skill 全局规则。页面特例只进该页 mapping/report。
 
