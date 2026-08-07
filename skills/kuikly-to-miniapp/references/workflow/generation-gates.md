@@ -47,6 +47,7 @@ python3 scripts/enforce_generation_gates.py \
 - **`view_tree.status` 必须为 `complete-tree`，且 `nested_child_count > 0`**（扁平 `candidate-tree` 禁止进业务生成）
 - **页面分析的 `visual_constraints` 不得为空**（ComposeView/几何样式必须进入 required visual source_ids）
 - structural AST 的 `ui_tree_node_coverage` 必须为 100%，且 AST blocker 必须为 0
+- 可见静态资源常量/getter 未解析到终端类型，或本地 page/common asset 缺唯一文件路径
 
 说明：历史上 brace-naive UI 抽取会把 `attr{}`/`event{}` 误当成节点结束，把 ComposeView 压成兄弟根节点；符号覆盖率仍“绿”，但视觉 mapping 为空，最终交付空壳页。详见 `conversion-pitfalls.md` §24。
 
@@ -95,8 +96,16 @@ python3 scripts/enforce_generation_gates.py \
 - `boundary_policy=preserve` 的组件没有 `reuse-component/new-component/platform-adapter` 规划
 - preserve 边界合同缺 `props/events/state_owner/lifecycle/visual_scope/interaction_scope/child_components`
 - 内部条目声明 `covered_by_boundary`，但边界合同未在 `covered_source_ids` 中逐项列出
+- inherited asset 缺原子 `target_contract`；至少包含 `source_ref/asset_kind/mapping_strategy`，
+  `copy-local` 还必须包含 `local_path/target_asset`
 - 多区域页面缺少已审核的 `ui-outline.json`，或仍有 `source-review-required` / `unresolved`
 - 一级区域缺少顺序、显示条件、布局摘要、数据源、资产、可见文案、目标策略或源码证据
+- 一级区域声明动态 `data_sources`，但没有结构化记录 source shape、目标可接受 shapes、
+  normalization，以及 empty / populated 最小场景；array-like 或 serialized-json 风险命中后
+  缺对应 observable-array-like、serialized-json / malformed 场景
+- 弹层调用方命中 PopViewSelect/PopOver/ActionSheet/Modal，却没有完成 presentation kind、
+  anchor/placement/mask/dismissal 和目标 adapter 分类；WebView 导航没有区分原生页、鉴权内部
+  H5、公共内部 H5、外部 H5 及 identity strategy
 - preserve 一级区域既未进入 outline，也未在 `candidate_dispositions` 中给出明确去向
 
 轻量 UI outline 只在 Gate B 防止整块模块、顺序和显示条件遗漏；它不做像素级判断，
@@ -112,6 +121,7 @@ Gate B 不要求为 preserve 组件内部的每个 `createAttr`、helper、局�
 3. 边界合同必须列出 `covered_source_ids`，并声明 props、events、状态所有者、
    生命周期、视觉范围、交互范围、子组件和 planned target。
 4. Gate C 仍按原始 source IDs 校验实现、UI 矩阵、交互与组件覆盖。
+5. 资产仍保留轻量原子合同；它不增加 planning task，只防止宽泛边界结论隐藏资源替换或漏拷贝。
 
 同理，ViewModel/Model/Helper/Repository 等非 UI owner 在内部能力不少于 6 项时可用
 owner contract 收口 `state/method/computed/request/effect/cleanup/handle/list`。合同必须

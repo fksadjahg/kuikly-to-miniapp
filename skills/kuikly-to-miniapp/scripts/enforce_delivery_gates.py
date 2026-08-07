@@ -168,6 +168,26 @@ def main():
     if pre_delivery_result.returncode:
         failures.append("independent pre-delivery source validation failed")
 
+    source_target_output = report_parent / "source-target-contract-validation.json"
+    source_target_cmd = [
+        sys.executable, str(script_dir / "validate_source_target_contracts.py"),
+        "--source-analysis", str(Path(args.source_analysis).resolve()),
+        "--mapping", str(Path(args.mapping).resolve()),
+        "--miniapp-root", str(Path(args.miniapp_root).resolve()),
+        "--target", str(Path(args.target).resolve()),
+        "--output", str(source_target_output), "--json",
+    ]
+    source_target_result = run_validator(
+        "source-target-contracts",
+        source_target_cmd,
+        inputs=[args.source_analysis, args.mapping, args.target],
+        outputs=[source_target_output],
+        evidence_path=evidence_dir / "source-target-contracts.json",
+    )
+    validator_evidence["source_target_contracts"] = source_target_result.evidence
+    if source_target_result.returncode:
+        failures.append("source-target semantic/asset contract validation failed")
+
     adversarial_output = report_parent / "adversarial-gap-report.json"
     adversarial_cmd = [
         sys.executable,
@@ -443,6 +463,7 @@ def main():
         "validator_evidence_dir": str(evidence_dir),
         "validator_reuse": {
             "pre_delivery_source": pre_delivery_result.reused,
+            "source_target_contracts": source_target_result.reused,
             "adversarial_gap": adversarial_result.reused,
             "component_coverage": component_result.reused,
             "compiled_wxml": [item.reused for item in wxml_results],
@@ -456,6 +477,7 @@ def main():
         "pre_delivery_validation": (
             failure_diagnostic(pre_delivery_result)
         ),
+        "source_target_contract_validation": failure_diagnostic(source_target_result),
         "adversarial_gap_validation": failure_diagnostic(adversarial_result),
         "component_coverage_validation": failure_diagnostic(component_result),
         "compiled_wxml_validation": [

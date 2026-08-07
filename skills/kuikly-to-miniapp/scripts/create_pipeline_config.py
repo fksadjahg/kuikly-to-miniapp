@@ -337,6 +337,22 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         )
         if pre_delivery_result.returncode:
             raise SystemExit(pre_delivery_result.returncode)
+        contract_output = work / "source-target-contract-validation.json"
+        contract_command = [
+            sys.executable, str(SCRIPT_DIR / "validate_source_target_contracts.py"),
+            "--source-analysis", str(analysis), "--mapping", str(mapping),
+            "--miniapp-root", str(miniapp), "--target", str(target),
+            "--output", str(contract_output), "--json",
+        ]
+        contract_result = run_validator(
+            "source-target-contracts",
+            contract_command,
+            inputs=[analysis, mapping, target],
+            outputs=[contract_output],
+            evidence_path=validation_evidence / "source-target-contracts.json",
+        )
+        if contract_result.returncode:
+            raise SystemExit(contract_result.returncode)
     elif stage == "runtime":
         interaction_document = read_json(interactions)
         required_contracts = [
@@ -602,8 +618,10 @@ def main() -> None:
              },
              "outputs": [
                  str(work / "ui-source-target-validation.json"),
+                 str(work / "source-target-contract-validation.json"),
                  str(work / "validation-evidence" / "ui-source-target.json"),
                  str(work / "validation-evidence" / "pre-delivery-source.json"),
+                 str(work / "validation-evidence" / "source-target-contracts.json"),
              ]},
             {"id": "build", "cwd": str(work), "command": [
                 sys.executable, str(SCRIPT_DIR / "targeted_taro_build.py"),

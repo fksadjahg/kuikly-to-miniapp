@@ -11,13 +11,19 @@
    ESLint、语法、import/export、组件入口、路由和 Taro 2 render scope。
 3. `validate_ui_source_target_matrix.py --strict` 逐节点、逐条件、逐文案/资产和逐视觉属性
    反查真实 JSX/SCSS。
-4. `targeted_taro_build.py` 在临时最小应用图中构建目标及其真实依赖闭包；只有用户明确要求
+4. `validate_source_target_contracts.py` 复用 `source-analysis` 做风险自适应静态核对：本地资源
+   默认要求字节一致；声明等价 URL 时核对目标证据；仅对复杂集合变换核对筛选谓词、首字符
+   分组和排序字段。未命中风险时只做线性扫描，Gate C 复用 pre-delivery 的 hash 证据。
+5. `targeted_taro_build.py` 在临时最小应用图中构建目标及其真实依赖闭包；只有用户明确要求
    发布/全应用回归时才额外运行完整 `build:weapp`。
-5. 校验编译 JS/JSON/WXML、递归 `usingComponents`、WXML bindings 和 source-target 硬合同；
+6. 校验编译 JS/JSON/WXML、递归 `usingComponents`、WXML bindings 和 source-target 硬合同；
    递归校验必须从编译入口 JSON 出发，要求每个本地组件 JS/JSON/WXML 非空，且注册别名真实出现
-   在父 WXML，禁止仅校验顶层页面后声称组件图通过。
-6. 按 UI → 交互 → 组件执行三步 parity，再运行 required/supporting 对抗差集。
-7. `enforce_delivery_gates.py` 独立核对新鲜证据；`finalize_conversion_report.py --strict`
+   在父 WXML；父 JS 静态传入的 `className` 若只在父 WXSS 定义、子 WXML 动态消费且子 WXSS
+   未定义，也按样式隔离失败。禁止仅校验顶层页面后声称组件图通过。
+   该轮复用同一次构建产物扫描 WXML 指令属性、WXSS UTF-8/ASCII 选择器和同分包入口，不另起
+   全量 build；任何一个递归节点失败均按分包白屏风险阻断。
+7. 按 UI → 交互 → 组件执行三步 parity，再运行 required/supporting 对抗差集。
+8. `enforce_delivery_gates.py` 独立核对新鲜证据；`finalize_conversion_report.py --strict`
    生成最终报告。
 
 Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、hash 变化或需要诊断时才打开
@@ -50,6 +56,9 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
   串台、Store 绑定或未调用模板；JSX `build*` helper 必须由主 render 传入纯数据，构建日志出现
   `renderBuild*` / “请先把 this.props 解构出来”即失败，不能只看退出码。
 - 编译目标的 JS/JSON/WXML 非空；递归本地组件产物完整且 WXML 校验通过。
+- 源 SCSS/CSS 与编译 WXSS 必须可按 UTF-8 严格解码且不含 U+FFFD；可见中文保留为数据/文本，
+  class/id 使用稳定 ASCII 业务标识。源码预检和递归编译组件图都拒绝非 ASCII class/id，避免
+  Sass/Taro 生成成功后才由微信开发者工具报 `unexpected �`。
 - 递归组件图同时核对样式作用域：子 WXML 内部 class 若只定义在父自定义组件 WXSS、子组件未
   生成对应 WXSS，则失败；静态矩阵中写对色值但落在错误 WXSS 作用域不能算视觉通过。
 - 递归组件图还要核对 preserve 组件的 `host_layout_contract`。父 Flex 的直接子节点若是自定义
@@ -104,6 +113,8 @@ Gate C 标记 `static-only`，不得写成 runtime passed。
 
 通过标准：每个 UI source ID 有目标证据/accepted difference，三条全局视觉规则通过，
 `ui-source-target-validation.json` 通过，`parity_validation.ui` 为 pass 或 accepted-difference。
+声明动态数据源的一级区域还必须把 outline 的 empty / populated 及风险触发场景写入可复现
+fixture/runtime cases；“组件文件存在”不能替代区域在对应数据状态下可见且内容正确。
 
 ### Step 2：交互
 
@@ -137,7 +148,7 @@ placeholder。`parity_validation.component.missing` 必须为空或全部具有�
 ## 5. 完成条件
 
 - collector/source analysis/mapping 的 required + supporting 事实已进入最终验证。
-- pre-delivery、目标 build、WXML/组件图、UI matrix、interaction、component、adversarial
+- pre-delivery、source-target 语义/资产合同、目标 build、WXML/组件图、UI matrix、interaction、component、adversarial
   和 strict parity 均具有当前输入哈希绑定的成功证据。
 - loading 在成功、业务失败、网络失败、鉴权和超时分支均能结束。
 - missing、partial、未接受 contract-mismatch 和关键 unverified 为零。

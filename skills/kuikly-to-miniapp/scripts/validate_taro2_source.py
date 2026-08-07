@@ -33,6 +33,20 @@ LOCAL_DEFAULT_REEXPORT_RE = re.compile(
     r"(?m)^\s*export\s*\{[^}\n]*\bdefault\s+as\s+[A-Z][A-Za-z0-9_$]*[^}\n]*\}"
     r"\s*from\s*['\"]\.[^'\"]+['\"]\s*;?"
 )
+UNAUTHENTICATED_INTERNAL_H5_TOKENS = ("getNetBaseUrl", "pagesRoute.webview")
+CROSS_SUBPACKAGE_IMPORT_RE = re.compile(r"['\"]@/package-[^/'\"]+/")
+COMMON_APPS_EMPTY_HIDE_RE = re.compile(
+    r"item\.code\s*===\s*MODULE_CODES\.commonApps[\s\S]{0,160}?"
+    r"(?:commonApps|this\.commonApps)\.length\s*>\s*0"
+)
+OBSERVABLE_FIELD_RE = re.compile(
+    r"@observable(?:\.[A-Za-z_$][\w$]*)?\s+"
+    r"(?:public\s+|private\s+|protected\s+|readonly\s+|static\s+)*"
+    r"(?P<name>[A-Za-z_$][\w$]*)"
+)
+ARRAY_IS_ARRAY_RE = re.compile(
+    r"Array\.isArray\(\s*(?:this\.)?(?P<name>[A-Za-z_$][\w$]*)\s*\)"
+)
 
 
 def line_for(text: str, offset: int) -> int:
@@ -91,6 +105,35 @@ def validate_file(path: Path) -> list[str]:
             f"{path}:{line_for(text, match.start())}: re-exporting a local default component "
             "through a named API barrel is unsafe in a Taro 2 build graph; import the view "
             "entry directly and keep constants/controllers in the barrel"
+        )
+    if all(token in text for token in UNAUTHENTICATED_INTERNAL_H5_TOKENS):
+        errors.append(
+            f"{path}:1: same-origin internal H5 is routed through the plain WebView; "
+            "classify the destination and use the project's authenticated WebView contract "
+            "so miniapp identity is injected instead of falling back to Official Account OAuth"
+        )
+    cross_package = CROSS_SUBPACKAGE_IMPORT_RE.search(text)
+    if "/kuikly-page/" in path.as_posix() and cross_package:
+        errors.append(
+            f"{path}:{line_for(text, cross_package.start())}: a kuikly-page subpackage cannot "
+            "import JS from another package-* subpackage; reuse a main-package adapter or "
+            "navigate to that subpackage's public page contract"
+        )
+    common_apps_hide = COMMON_APPS_EMPTY_HIDE_RE.search(text)
+    if common_apps_hide:
+        errors.append(
+            f"{path}:{line_for(text, common_apps_hide.start())}: COMMON_APPS must not disappear "
+            "when its fetched list is empty; preserve the module and its native 全部应用 fallback"
+        )
+    observable_fields = {match.group("name") for match in OBSERVABLE_FIELD_RE.finditer(text)}
+    for match in ARRAY_IS_ARRAY_RE.finditer(text):
+        if match.group("name") not in observable_fields:
+            continue
+        errors.append(
+            f"{path}:{line_for(text, match.start())}: Array.isArray rejects MobX "
+            f"ObservableArray field {match.group('name')!r}; normalize observable/array-like "
+            "collections at the data boundary (for example with slice/Array.from) and "
+            "preserve empty/populated behavior"
         )
     return errors
 

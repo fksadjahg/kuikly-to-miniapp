@@ -28,6 +28,18 @@ CAPABILITY_PATTERNS = {
     "list": (r"\bList\s*\{", r"\bLazyColumn\s*\{", r"\bSwiper\s*\{", r"\.forEach\s*\{", r"\.map\s*\{"),
     "assets": (r"\bImage\s*\{", r"\bLottie\b", r"\bR\.(?:drawable|string|color)", r"\bresource"),
     "platform": (r"\bexpect\s+", r"\bactual\s+", r"\bPlatform\b", r"\bandroid\b", r"\bios\b", r"\bohos\b"),
+    "data_shape": (
+        r"\bobservable(?:List|Set|Map)\b", r"\b(?:isEmpty|isNotEmpty)\s*\(",
+        r"\b(?:JSONObject|JSONArray|decodeFromString|parseObject|parseArray)\b",
+    ),
+    "overlay_presentation": (
+        r"\b(?:PopViewSelect|PopOver|ActionSheet|ModalFrame|AlertDialog)\b",
+        r"\b(?:createPopover|showActionSheet|showModalFrame)\s*\(",
+    ),
+    "authenticated_h5": (
+        r"\b(?:toH5|toH5CommonPage|WebView)\b", r"\bROUTE_H5_[A-Z0-9_]+\b",
+        r"static/index\.html",
+    ),
     # Kotlin callback?.invoke(...) is ordinary static callback dispatch and must
     # not promote a presentation component into a dynamic/reflection workflow.
     "dynamic_dispatch": (r"\bClass\.forName\b", r"\breflection\b", r"\bgetMethod\b"),
@@ -47,6 +59,9 @@ CAPABILITY_REFERENCES = {
     "list": ["kuikly/kuikly-framework.md §8、§13", "kuikly/source-analysis-rules.md §10–11"],
     "assets": ["kuikly/source-analysis-rules.md §10–11", "mapping/mapping-rules.md §5–7"],
     "platform": ["kuikly/source-analysis-rules.md §12–14", "mapping/mapping-rules.md §11–12"],
+    "data_shape": ["mapping/mapping-rules.md §4、§7.4", "mapping/conversion-pitfalls.md §31、§40"],
+    "overlay_presentation": ["mapping/mapping-rules.md §6.1", "mapping/conversion-pitfalls.md §33、§38"],
+    "authenticated_h5": ["mapping/mapping-rules.md §10", "mapping/conversion-pitfalls.md §40.2"],
     "dynamic_dispatch": ["kuikly/source-collection-rules.md §4", "kuikly/source-analysis-rules.md §15–17"],
 }
 
@@ -135,10 +150,27 @@ def build_probe(source: Path, source_kind: str = "auto") -> dict:
 
     dependency = min(3, (imports >= 12) + (imports >= 24) + (imports >= 40))
     async_risk = min(3, int("timer_async" in capabilities) + int("request" in capabilities) * 2)
-    interaction = min(3, int("events" in capabilities) + int("route" in capabilities) + int("ref_controller" in capabilities))
-    platform = min(3, int("module_bridge" in capabilities) + int("platform" in capabilities) * 2)
+    interaction = min(
+        3,
+        int("events" in capabilities)
+        + int("route" in capabilities)
+        + int("ref_controller" in capabilities)
+        + int("overlay_presentation" in capabilities),
+    )
+    platform = min(
+        3,
+        int("module_bridge" in capabilities)
+        + int("platform" in capabilities) * 2
+        + int("authenticated_h5" in capabilities),
+    )
     ambiguity = min(3, int("dynamic_dispatch" in capabilities) * 2 + int("event_bus" in capabilities))
-    visual = min(3, int("assets" in capabilities) + int("list" in capabilities) + int(ui_nodes >= 30))
+    visual = min(
+        3,
+        int("assets" in capabilities)
+        + int("list" in capabilities)
+        + int(ui_nodes >= 30)
+        + int("data_shape" in capabilities),
+    )
     size = min(3, int(lines >= 250) + int(lines >= 600) + int(lines >= 1200))
     vector = {
         "dependency": dependency,
@@ -174,7 +206,10 @@ def build_probe(source: Path, source_kind: str = "auto") -> dict:
     }
     expansions = ["entry", "public-contract", "ui-tree"]
     for capability in capabilities:
-        if capability in {"request", "route", "storage", "module_bridge", "event_bus", "platform", "dynamic_dispatch"}:
+        if capability in {
+            "request", "route", "storage", "module_bridge", "event_bus", "platform",
+            "dynamic_dispatch", "data_shape", "overlay_presentation", "authenticated_h5",
+        }:
             expansions.append(capability)
 
     return {

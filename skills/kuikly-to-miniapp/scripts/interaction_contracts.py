@@ -32,6 +32,10 @@ NAVIGATION_FIELDS = {
     "return_behavior",
     "failure_behavior",
 }
+WEBVIEW_FIELDS = {"destination_kind", "identity_strategy", "target_adapter"}
+PRESENTATION_FIELDS = {
+    "kind", "anchor", "placement", "mask", "dismissal", "target_adapter",
+}
 TARGET_FIELDS = {"handler", "state_owner", "effect_order", "settle_owner", "target_evidence"}
 UNRESOLVED = {"", "unknown", "unresolved", "pending", "source-review-required", None}
 NON_NAVIGATION_ROUTE_HELPERS = (
@@ -166,7 +170,7 @@ def unresolved_navigation(route: dict) -> dict:
             mode = "webview"
         else:
             mode = "navigateTo"
-    return {
+    result = {
         "destination": destination,
         "mode": mode,
         "open_helper": helper,
@@ -178,6 +182,46 @@ def unresolved_navigation(route: dict) -> dict:
         "return_behavior": "close current page" if mode == "navigateBack" else "none",
         "failure_behavior": "not-handled-explicitly-in-source",
     }
+    if str(mode).lower() == "webview":
+        result.update({
+            "destination_kind": "unresolved",
+            "identity_strategy": "unresolved",
+            "target_adapter": "unresolved",
+        })
+    return result
+
+
+def presentation_from_excerpt(excerpt: dict):
+    """Draft only when the source caller proves an overlay family."""
+    text = str((excerpt or {}).get("text") or "")
+    if re.search(r"\b(?:PopViewSelect|PopOver|createPopover)\b", text):
+        return {
+            "kind": "anchored-popover",
+            "anchor": "unresolved",
+            "placement": "unresolved",
+            "mask": "unresolved",
+            "dismissal": "unresolved",
+            "target_adapter": "unresolved",
+        }
+    if re.search(r"\b(?:showActionSheet|ActionSheet)\b", text):
+        return {
+            "kind": "action-sheet",
+            "anchor": "none",
+            "placement": "bottom",
+            "mask": "source-review-required",
+            "dismissal": "source-review-required",
+            "target_adapter": "unresolved",
+        }
+    if re.search(r"\b(?:ModalFrame|AlertDialog|showModalFrame|showDialog)\b", text):
+        return {
+            "kind": "modal",
+            "anchor": "none",
+            "placement": "center",
+            "mask": "source-review-required",
+            "dismissal": "source-review-required",
+            "target_adapter": "unresolved",
+        }
+    return None
 
 
 def base_contract(identifier: str, tier: str, trigger: dict, source_evidence: list) -> dict:
@@ -207,6 +251,7 @@ def base_contract(identifier: str, tier: str, trigger: dict, source_evidence: li
         },
         "observable_results": trigger.get("observable_results", []),
         "navigation": None,
+        "presentation": None,
         "target_contract": {
             "handler": "unresolved",
             "state_owner": "unresolved",
@@ -374,6 +419,13 @@ def draft_contracts(analysis: dict, source_analysis_path: Path) -> dict:
         )
         contract["source_ids"] = [source_id(item, "event") for item in group]
         contract["gesture_family"] = event_names
+        # 人工源码复核可以显式写入 presentation（包括 null）。这能避免事件窗口末尾
+        # 紧邻的下一个 helper 名称被误判成当前点击事件的弹层形态。
+        contract["presentation"] = (
+            event_dict.get("presentation")
+            if "presentation" in event_dict
+            else presentation_from_excerpt(excerpt)
+        )
         linked_routes = route_by_trigger.get(str(event_dict.get("handler") or ""), [])
         nav_routes = [route for route in linked_routes if route_is_navigation(route)]
         if len(nav_routes) == 1:
@@ -546,6 +598,30 @@ def validate_contract(contract: dict, stage: str) -> list[str]:
                     failures.append(prefix + f"navigation.{key} unresolved")
                 elif contains_placeholder(navigation.get(key)):
                     failures.append(prefix + f"navigation.{key} contains placeholder content")
+            if str(navigation.get("mode") or "").lower() == "webview":
+                for key in sorted(WEBVIEW_FIELDS):
+                    if key not in navigation or not is_resolved(navigation.get(key)):
+                        failures.append(prefix + f"navigation.{key} unresolved for WebView")
+                    elif contains_placeholder(navigation.get(key)):
+                        failures.append(
+                            prefix + f"navigation.{key} contains placeholder content"
+                        )
+    presentation = contract.get("presentation")
+    if presentation is not None:
+        if not isinstance(presentation, dict):
+            failures.append(prefix + "presentation must be an object or null")
+        else:
+            for key in sorted(PRESENTATION_FIELDS):
+                if key not in presentation or not is_resolved(presentation.get(key)):
+                    failures.append(prefix + f"presentation.{key} unresolved")
+                elif contains_placeholder(presentation.get(key)):
+                    failures.append(
+                        prefix + f"presentation.{key} contains placeholder content"
+                    )
+            if presentation.get("kind") not in {
+                "anchored-popover", "action-sheet", "modal", "bottom-sheet",
+            }:
+                failures.append(prefix + "presentation.kind is not a supported overlay family")
     status = str(contract.get("status") or "").lower()
     if status in {"source-review-required", "pending", "draft", ""}:
         failures.append(prefix + f"status={status or 'missing'}")

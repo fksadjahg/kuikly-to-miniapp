@@ -248,6 +248,9 @@ Attr、Event、imperative ref、回调、条件/集合使用和 Demo 路径做�
 - 资源清单、Page ID scoped 目录和平台专用资源。
 
 动态资源不能只记录表达式；要追踪变量来源、可能值和真实文件。每个资源输出 `reference`、候选文件、资源类型、解析状态；零匹配和多匹配都属于未解决项。
+`ImageUri.pageAssets/commonAssets(ASSET_NAME)` 以及 UI 中的 `src(ICON_NAME)` 必须沿唯一
+`const val`/getter 继续解析；Collector 资源定位使用终端文件名，Analyzer 同时保留原始符号链。
+同名常量有多个不同值时不得任选，必须标记 ambiguous。
 
 ## 6. 递归、容量与停止规则
 

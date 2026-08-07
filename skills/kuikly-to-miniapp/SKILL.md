@@ -47,6 +47,12 @@ Kuikly 源码是业务事实源。保持参数、状态、请求、交互顺序�
 简单任务因没有提升信号自然快速收敛，不另设低标准快流程；具体协议见
 [`references/workflow/risk-adaptive-pipeline.md`](references/workflow/risk-adaptive-pipeline.md)。
 
+四类横切风险不新增流水线阶段，只挂入现有门禁：最终 WXML/WXSS 语法归 Build；一级区域的
+存在、可见条件和空/有数据行为归 Gate B UI outline 与 Gate C UI 证据；Observable/array-like、
+序列化 JSON 等输入形态只在命中动态数据源时生成场景；Popover/ActionSheet/Modal 及原生页、
+鉴权 H5、公共 H5 先分类再选 adapter。风险未命中时不得增加对应人工合同或 runtime case；
+风险命中但缺合同/证据时，不得用组件存在、Taro build 成功或普通跳转代替等价证明。
+
 ## 默认入口与持续恢复
 
 完整转换优先执行：
@@ -94,6 +100,8 @@ collector、AST/UI tree、语义分析、组件 inventory、IR 和 mapping 草�
   manifest 或 collector 实现变化时自动失效。页面自动扩容必须复用同一内存索引。
 - collector 截断、依赖/资产/符号未解决、AST/UI 覆盖不足或 `analysis_blockers` 非空时，
   Gate A 必须阻断。
+- 可见资源引用若经过 Kotlin 常量/getter，必须解析到终端 URL、icon key 或本地文件；静态符号
+  仍停在 `asset_kind=other`，或本地资源没有唯一 `local_path` 时，Gate A 必须阻断。
 - Gate A 成功证据绑定 source analysis、collector、component inventory、validator 实现和输出 hash；
   只合并规划任务时不得重复 refine 或 Gate A。
 
@@ -106,11 +114,18 @@ required + supporting 能力、可见 UI、交互链和 preserve 组件合同必
 产生 reuse candidate，打开目标实现和调用方核对后才能确认复用。
 Gate B 失败时只消费 `unresolved-decisions.json`；禁止把完整 mapping/source-analysis 再注入
 Agent 上下文。成功时该文件必须为 `status=ready`、`unresolved_count=0`。
+边界合同仍用于压缩规划，但不能吞掉资产的原子映射义务；每个 inherited asset 必须保留
+`source_ref/asset_kind/mapping_strategy`，`copy-local` 还必须包含源路径与计划目标路径。
 
 当 `task-graph.json.should_split=true` 时，按 `task-orchestration.md` 使用私有
 `parallel/<task-id>/` 产物，主线程校验证据并合并；目标业务代码、共享 JSON、路由和报告
 始终保持单写者。多区域页面必须先审核 `ui-outline.json`，但 outline 不替代 Gate C 的
 逐节点视觉矩阵。
+
+多区域 outline 中只有声明了 `data_sources` 的区域才补数据形态与最小场景：至少覆盖 empty / populated；
+目标接受 MobX array-like 或 serialized-json 时，再分别增加 observable-array-like、
+serialized-json / malformed。交互合同只在源调用方命中弹层或 WebView 时增加
+presentation/navigation adapter 分类；普通静态组件不承担这些字段。
 
 Supervisor 对所有任务统一按风险与未决策能力组规划；单个 ComposeView 无 request、route、
 storage/cache、module、event bus 或平台副作用，且正向业务文件、公开合同、gesture family、
@@ -151,11 +166,13 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
    拒绝 builtin 名冲突、props rest、全局 ESLint 禁用、JSX render prop、任意 `rpx` token、
    非大写 `px/Px/pX` token 和非 `PX` 长度字面量，再校验 ESLint、import/export、路由、组件入口和 render scope。
 2. 反查 UI source-target 矩阵。
-3. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
-4. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；Taro
+3. 运行风险自适应 source-target 合同检查：本地资源按字节哈希核对；仅当源函数命中
+   筛选/分组/排序等复杂变换时，核对谓词、分组键和排序字段见证。结果按输入 hash 缓存。
+4. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
+5. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；Taro
    输出“请先把 this.props 解构出来”的 renderBuild* 警告即失败，不得因进程退出码为 0 放行。
-5. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
-6. 执行 Gate C 与严格审计。
+6. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
+7. 执行 Gate C 与严格审计。
 
 每个确定性 validator 把命令、输入路径/哈希、输出哈希、退出码和耗时写入工作区
 `validation-evidence/`。Gate C 只复用命令实现、输入和输出均未变化的成功证据；失败证据、

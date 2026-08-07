@@ -16,6 +16,7 @@ INLINE_COMPONENT_ALIASES = {
     "Row": {"View"},
     "Column": {"View"},
     "List": {"ScrollView"},
+    "Scroller": {"ScrollView"},
     "Hover": {"View"},
     "Image": {"Image"},
     "Text": {"Text"},

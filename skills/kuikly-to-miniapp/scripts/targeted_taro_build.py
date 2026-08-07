@@ -19,6 +19,13 @@ TARO_RENDER_SCOPE_WARNING = "请先把 this.props 解构出来才进行使用"
 WXML_CLASS_ATTRIBUTE = re.compile(r'\bclass="([^"]*)"')
 CLASS_TOKEN = re.compile(r"\b[A-Za-z_][\w-]*-[\w-]+\b")
 WXSS_CLASS_SELECTOR = re.compile(r"\.([A-Za-z_][\w-]*)")
+WXSS_COMMENT_OR_STRING = re.compile(
+    r"/\*[\s\S]*?\*/|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\""
+)
+WXSS_CLASS_OR_ID = re.compile(r"[.#](?P<name>(?:\\.|[\w-])+)")
+FORWARDED_CLASS_PROP = re.compile(
+    r"[\"']className[\"']\s*:\s*[\"']([^\"']+)[\"']"
+)
 
 
 def write_text(path: Path, value: str) -> None:
@@ -186,19 +193,82 @@ def wxss_classes(base: Path) -> set[str]:
     return set(WXSS_CLASS_SELECTOR.findall(path.read_text(encoding="utf-8")))
 
 
-def misplaced_component_styles(owner_base: Path, dependency_base: Path) -> list[str]:
+def wxss_syntax_safety(base: Path) -> list[str]:
+    """Catch WXSS bytes/selectors that Taro emits but WeChat DevTools rejects later."""
+    path = Path(f"{base}.wxss")
+    if not path.is_file():
+        return []
+    raw = path.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [f"{path} is not valid UTF-8 at byte {exc.start}"]
+    failures = []
+    replacement = text.find("\ufffd")
+    if replacement >= 0:
+        line = text.count("\n", 0, replacement) + 1
+        failures.append(f"{path}:{line} contains Unicode replacement character U+FFFD")
+    masked = WXSS_COMMENT_OR_STRING.sub(lambda match: " " * len(match.group(0)), text)
+    for match in WXSS_CLASS_OR_ID.finditer(masked):
+        name = match.group("name")
+        if any(ord(char) > 127 for char in name):
+            line = text.count("\n", 0, match.start()) + 1
+            failures.append(
+                f"{path}:{line} contains non-ASCII selector identifier "
+                f"{match.group(0)!r}; WeChat WXSS can reject the first UTF-8 byte"
+            )
+    return failures
+
+
+def wxml_forwards_class_name(base: Path) -> bool:
+    path = Path(f"{base}.wxml")
+    if not path.is_file():
+        return False
+    return any(
+        "className" in attribute
+        for attribute in WXML_CLASS_ATTRIBUTE.findall(path.read_text(encoding="utf-8"))
+    )
+
+
+def forwarded_class_tokens(base: Path) -> set[str]:
+    path = Path(f"{base}.js")
+    if not path.is_file():
+        return set()
+    return {
+        token
+        for value in FORWARDED_CLASS_PROP.findall(path.read_text(encoding="utf-8"))
+        for token in CLASS_TOKEN.findall(value)
+    }
+
+
+def misplaced_component_styles(
+    owner_base: Path, dependency_base: Path, unique_dynamic_consumer: bool = False
+) -> list[str]:
     """Find child-internal classes defined only in a parent custom component WXSS."""
     misplaced = sorted(
         (wxml_classes(dependency_base) & wxss_classes(owner_base))
         - wxss_classes(dependency_base)
     )
-    if not misplaced:
-        return []
-    return [
-        f"{dependency_base}.wxml uses classes defined only in parent custom-component "
-        f"WXSS {owner_base}.wxss: {', '.join(misplaced)}; move/import the styles into "
-        "the child component because WeChat style isolation blocks parent WXSS"
-    ]
+    failures = []
+    if misplaced:
+        failures.append(
+            f"{dependency_base}.wxml uses classes defined only in parent custom-component "
+            f"WXSS {owner_base}.wxss: {', '.join(misplaced)}; move/import the styles into "
+            "the child component because WeChat style isolation blocks parent WXSS"
+        )
+    if unique_dynamic_consumer and wxml_forwards_class_name(dependency_base):
+        forwarded = sorted(
+            (forwarded_class_tokens(owner_base) & wxss_classes(owner_base))
+            - wxss_classes(dependency_base)
+        )
+        if forwarded:
+            failures.append(
+                f"{owner_base}.js forwards className to {dependency_base}.wxml but the "
+                f"classes exist only in parent WXSS: {', '.join(forwarded)}; copy/import "
+                "the size/layout rules into the child because WeChat style isolation can "
+                "otherwise collapse the rendered component to zero size"
+            )
+    return failures
 
 
 def component_base(output_root: Path, owner_json: Path, reference: str) -> Path | None:
@@ -231,12 +301,16 @@ def verify_component_graph(output_root: Path, entry_base: Path) -> tuple[list[di
         owner_json = Path(f"{owner_base}.json")
         owner_wxml = Path(f"{owner_base}.wxml")
         missing_owner = verify_artifact(owner_base)
+        owner_wxss_failures = wxss_syntax_safety(owner_base)
         checks.append({
             "component": str(owner_base),
             "artifacts_present": not missing_owner,
             "missing": missing_owner,
+            "wxss_syntax_safety_passed": not owner_wxss_failures,
+            "wxss_syntax_safety_failures": owner_wxss_failures,
         })
         failures.extend(missing_owner)
+        failures.extend(owner_wxss_failures)
         if missing_owner or not owner_json.is_file():
             continue
         try:
@@ -245,6 +319,18 @@ def verify_component_graph(output_root: Path, entry_base: Path) -> tuple[list[di
             failures.append(f"unreadable component JSON {owner_json}: {exc}")
             continue
         wxml_text = owner_wxml.read_text(encoding="utf-8") if owner_wxml.is_file() else ""
+        resolved_local_dependencies = []
+        for reference in (document.get("usingComponents") or {}).values():
+            try:
+                candidate = component_base(output_root, owner_json, str(reference))
+            except ValueError:
+                continue
+            if candidate is not None:
+                resolved_local_dependencies.append(candidate)
+        dynamic_class_consumers = sum(
+            1 for candidate in resolved_local_dependencies
+            if wxml_forwards_class_name(candidate)
+        )
         for alias, reference in (document.get("usingComponents") or {}).items():
             try:
                 dependency = component_base(output_root, owner_json, str(reference))
@@ -267,8 +353,12 @@ def verify_component_graph(output_root: Path, entry_base: Path) -> tuple[list[di
                 )
             dependency_missing = verify_artifact(dependency)
             failures.extend(dependency_missing)
-            if not dependency_missing:
-                style_failures = misplaced_component_styles(owner_base, dependency) \
+            dependency_wxss_failures = wxss_syntax_safety(dependency)
+            failures.extend(dependency_wxss_failures)
+            if not dependency_missing and not dependency_wxss_failures:
+                style_failures = misplaced_component_styles(
+                    owner_base, dependency, dynamic_class_consumers == 1
+                ) \
                     if document.get("component") is True else []
                 failures.extend(style_failures)
                 checks.append({

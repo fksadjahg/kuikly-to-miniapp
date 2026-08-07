@@ -222,8 +222,15 @@ def maybe_mark_implemented(entry: dict, evidence: List[str]) -> None:
             merged.append(item)
     entry["target_evidence"] = merged
 
+    verification = entry.get("verification") or []
+    if not isinstance(verification, list):
+        verification = [verification]
+    if "static-source-evidence" not in verification:
+        verification.append("static-source-evidence")
+    entry["verification"] = verification
+
     status = str(entry.get("status") or "").lower()
-    if status in {"", "pending", "mapped", "in-progress"}:
+    if status in {"", "pending", "mapped", "in-progress", "planned", "inherited"}:
         entry["status"] = "implemented"
     target = entry.get("target")
     if (target in (None, "", "unknown") or not is_file_target(target)) and evidence:

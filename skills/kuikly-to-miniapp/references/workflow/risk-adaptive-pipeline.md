@@ -51,8 +51,10 @@ Agent 扩散上下文。
 ## 构建前预检
 
 `validate_taro2_source.py` 在 ESLint/Babel/隔离构建之前拦截高频晚失败：本地组件名与 Taro builtin
-冲突、`this.props` rest 展开、文件级 ESLint 禁用和 JSX-returning render/slot prop。预检失败只
-修复命中源码，不启动构建或额外规划 Agent。
+冲突、`this.props` rest 展开、文件级 ESLint 禁用、JSX-returning render/slot prop、observable
+集合被 `Array.isArray` 误判，以及内部业务 H5 误走普通 WebView。预检失败只修复命中源码，
+不启动构建或额外规划 Agent。Probe 仅为实际命中的 data-shape、overlay-presentation、
+authenticated-h5 增加对应阅读/合同切片，不改变八阶段，也不让无关页面承担场景成本。
 
 ## 终止与成功
 

@@ -339,7 +339,7 @@ if (pagesRoute.hasOwnProperty(url)) {        // ← 按 KEY 查表
 
 1. `option.url` **必须是 `pagesRoute` 的 key**（如 `'webview'`、`'home'`），**不是**完整路由字符串。传 `pagesRoute.webview + '?url=...'` 这类完整路径会被 `hasOwnProperty` 判否，弹「未找到对应page！」toast 且不跳转——表现就是「整个页面点击都无反应」。
 2. query 参数走**第二个 `params` 参数**（对象），由 `getPagePath` 拼接编码；不要把 `?a=b` 手拼进 `option.url`。
-3. 打开 WebView 承载外部 H5 URL 时，**项目通用写法是直接 `Taro.navigateTo({ url: pagesRoute.webview + '?url=' + encodeURIComponent(target) })`**（全项目 `pages/wxme`、`store/guide.js`、`utils/common_utils.js` 等均如此），**不要**用 `navigateToPage({ url: pagesRoute.webview + '?url=...' })`——后者因 key 查表失败而静默。此处属于「确认不需要 helper 的权限/栈逻辑后，可用裸 `Taro.navigateTo`」的明确例外。
+3. 打开普通第三方 H5 URL 时，项目通用写法可直接使用 `pagesRoute.webview`；但打开 `${getNetBaseUrl()}/static/index.html#...` 这类**相册内部 H5** 时，必须复用 `/package-increase/pages/webview/index?encodeToken=0&url=...`（或其已验证 helper）。后者会等待小程序登录并注入 token；误用普通 `/package-album/pages/webview/index` 会让 H5 回退公众号 OAuth，出现“微信号未绑定为公众号网页开发者”的身份弹框。转换页若位于独立分包，不得 import 另一个 `package-*` 分包的 JS helper；应复用主包 adapter，或只导航到对方公开 page 合同。
 4. 选用 `navigateToPage` 前，先打开 `route_utils.js` 核对：①`pagesRoute` 是否有该 key；②是否存在领域 `navigateToXxx` helper 已封装权限/栈/编码——有则优先 reuse。
 
 Taro 官方导航语义：`navigateTo` 保留当前非 tabBar 页面，`redirectTo` 替换，`switchTab` 打开 tab，`reLaunch` 清栈，`navigateBack` 返回。页面栈有限，项目 helper 进一步封装了策略。

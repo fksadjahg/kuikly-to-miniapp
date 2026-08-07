@@ -14,6 +14,11 @@ RENDER_TEMPLATE_DECLARATION = re.compile(
     r'<template\s+name=["\'](render[A-Za-z0-9_]*)["\']'
 )
 SLOT_IN_ATTRIBUTE = re.compile(r"=\s*[\"'][^\"']*<slot\b", re.IGNORECASE)
+WXML_TAG_IN_ATTRIBUTE = re.compile(
+    r'(?:=\s*"[^"]*<\s*/?[A-Za-z][\w:-]*(?:\s|/?>))'
+    r"|(?:=\s*'[^']*<\s*/?[A-Za-z][\w:-]*(?:\s|/?>))",
+    re.IGNORECASE,
+)
 AUTO_EVENT_BINDING = re.compile(
     r'\b(?:bind|catch)[a-z]+=["\'](anonymousFunc\d+)["\']'
 )
@@ -68,6 +73,16 @@ def main():
             "(commonly `class=\"{{<slot />}}\"`). Do not use `children`/slot as a JSX "
             "attribute condition; render children only as a node and pass an explicit "
             "boolean prop such as `customAreaVisible` for className/style/condition logic."
+        )
+
+    match = WXML_TAG_IN_ATTRIBUTE.search(text)
+    if match:
+        line = text.count("\n", 0, match.start()) + 1
+        raise SystemExit(
+            f"{path}:{line}: compiled WXML writes a WXML tag inside an attribute "
+            "value. Taro 2 commonly emits this when a JSX-valued temporary participates "
+            "in a conditional expression (for example `content ? <View /> : null`). "
+            "Return each static JSX branch directly from the render helper instead."
         )
 
     unused_templates = sorted(

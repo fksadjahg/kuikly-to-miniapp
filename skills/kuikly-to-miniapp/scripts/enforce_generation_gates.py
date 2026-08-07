@@ -453,6 +453,25 @@ def ui_tree_blockers(analysis: dict) -> list:
         failures.append(
             "asset_inventory is empty although reachable Image/Icon/PAG/media nodes exist"
         )
+    for item in asset_inventory or []:
+        if not isinstance(item, dict):
+            continue
+        source_id = item.get("source_id") or "asset.unknown"
+        kind = item.get("asset_kind")
+        status = item.get("status")
+        if status == "source-review-required":
+            failures.append(f"{source_id} has an unresolved visible asset source")
+        if kind in {"page_assets", "common_assets"} and not item.get("local_path"):
+            failures.append(
+                f"{source_id} is {kind} but has no uniquely resolved local_path"
+            )
+        resolved_ref = str(item.get("resolved_source_ref") or item.get("source_ref") or "")
+        if kind == "other" and re.fullmatch(
+            r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Z0-9_]*", resolved_ref
+        ):
+            failures.append(
+                f"{source_id} is still a static symbol classified as asset_kind=other"
+            )
     if has_text_nodes and not copy_matrix:
         failures.append(
             "copy_matrix is empty although reachable Text/RichText/Link content exists"
@@ -573,6 +592,22 @@ def mapping_blockers(
                     f"{source_id} boundary contract {covered_by} missing "
                     + ",".join(missing_contract)
                 )
+            if item.get("category") == "asset":
+                atomic = item.get("target_contract")
+                atomic_missing = [
+                    key for key in ("source_ref", "asset_kind", "mapping_strategy")
+                    if not isinstance(atomic, dict)
+                    or atomic.get(key) in (None, "", "unresolved")
+                ]
+                if isinstance(atomic, dict) and atomic.get("mapping_strategy") == "copy-local":
+                    for key in ("local_path", "target_asset"):
+                        if atomic.get(key) in (None, "", "unresolved"):
+                            atomic_missing.append(key)
+                if atomic_missing:
+                    incomplete.append(
+                        f"{source_id} inherited asset obligation missing "
+                        + ",".join(sorted(set(atomic_missing)))
+                    )
             # 内部能力仍逐 source_id 保留，但目标合同由已审阅的组件边界合同继承，
             # 避免对 createAttr/helper/视觉原子项重复填写同一目标文件。
             continue

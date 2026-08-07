@@ -85,6 +85,7 @@ def build_draft(source_analysis: dict, component_inventory: dict) -> dict:
             "visibility_condition": "source-review-required",
             "layout_summary": "source-review-required",
             "data_sources": [],
+            "data_scenarios": [],
             "assets": [],
             "visible_copy": [],
             "target_strategy": "source-review-required",
@@ -161,9 +162,60 @@ def validate_outline(
         for field in ("visibility_condition", "layout_summary", "target_strategy"):
             if not _non_placeholder(region.get(field)):
                 failures.append(f"{prefix}.{field} requires source-reviewed content")
-        for field in ("data_sources", "assets", "visible_copy", "source_evidence"):
+        for field in (
+            "data_sources", "data_scenarios", "assets", "visible_copy", "source_evidence",
+        ):
             if not isinstance(region.get(field), list):
                 failures.append(f"{prefix}.{field} must be an array")
+        data_sources = region.get("data_sources") or []
+        target_shapes: set[str] = set()
+        for source_index, source in enumerate(data_sources):
+            source_prefix = f"{prefix}.data_sources[{source_index}]"
+            if not isinstance(source, dict):
+                failures.append(
+                    f"{source_prefix} must be an object with name/source_shape/"
+                    "target_shapes/normalization"
+                )
+                continue
+            for field in ("name", "source_shape", "normalization"):
+                if not _non_placeholder(source.get(field)):
+                    failures.append(f"{source_prefix}.{field} is required")
+            shapes = source.get("target_shapes")
+            if not isinstance(shapes, list) or not shapes or not all(
+                _non_placeholder(item) for item in shapes
+            ):
+                failures.append(f"{source_prefix}.target_shapes must be a non-empty array")
+            else:
+                target_shapes.update(str(item) for item in shapes)
+        scenarios = region.get("data_scenarios") or []
+        if data_sources:
+            by_name = {}
+            for scenario_index, scenario in enumerate(scenarios):
+                scenario_prefix = f"{prefix}.data_scenarios[{scenario_index}]"
+                if not isinstance(scenario, dict):
+                    failures.append(f"{scenario_prefix} must be an object")
+                    continue
+                name = str(scenario.get("name") or "")
+                if not _non_placeholder(name):
+                    failures.append(f"{scenario_prefix}.name is required")
+                    continue
+                if name in by_name:
+                    failures.append(f"{prefix}.data_scenarios has duplicate name: {name}")
+                by_name[name] = scenario
+                for field in ("expected_visibility", "expected_content"):
+                    if not _non_placeholder(scenario.get(field)):
+                        failures.append(f"{scenario_prefix}.{field} is required")
+            required_scenarios = {"empty", "populated"}
+            if "observable-array-like" in target_shapes:
+                required_scenarios.add("observable-array-like")
+            if "serialized-json" in target_shapes:
+                required_scenarios.update({"serialized-json", "malformed"})
+            missing_scenarios = sorted(required_scenarios - set(by_name))
+            if missing_scenarios:
+                failures.append(
+                    f"{prefix}.data_scenarios missing risk cases: "
+                    + ", ".join(missing_scenarios)
+                )
         if not region.get("source_evidence"):
             failures.append(f"{prefix}.source_evidence must not be empty")
         if region.get("review_status") != "reviewed":

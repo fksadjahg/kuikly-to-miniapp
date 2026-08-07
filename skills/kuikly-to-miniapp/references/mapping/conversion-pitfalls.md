@@ -271,6 +271,23 @@ renderContent = () => {
 - 人工验证：检查 `usingComponents` 对应节点实际出现在页面 WXML，而非仅存在 JSON 引用。
 - 关联文件/脚本：`validate_taro2_wxml_bindings.py`、`references/validation/delivery-validation.md`。
 
+## 8.1 Taro 2 JSX 临时变量被序列化进 WXML 条件属性
+
+- 现象：Taro 构建退出码为 0，但微信开发者工具报 `Bad attr wx:if`、`unexpected {`；生成文件出现
+  `wx:if="{{<block>...</block>}}"`，整个分包无法编译，相关页面白屏。
+- 流水线断点：实现兜底 | 编译 WXML 属性语法校验。
+- 报错/日志关键词：`Bad attr wx:if`、`unexpected {`、`wx:if="{{<block`、`wx:if="{{<view`。
+- 共性根因：`render*` helper 先把 JSX 赋给临时变量，再以该变量参与三元、逻辑与或或存在性条件；
+  Taro 2 把 JSX 临时值展开成 WXML 节点后，又错误地把节点文本写进 `wx:if/wx:elif` 属性。
+- 错误写法：`let content = null; if (kind === A) content = <A />; return content ? <View>{content}</View> : null;`。
+- 正确写法：每个互斥条件直接 `return <View><A /></View>`，其他分支继续顺序判断，未知分支返回
+  稳定空 JSX；不要让 JSX 值本身参与条件判断。
+- 可自动校验：构建后 `validate_taro2_wxml_bindings.py` 拒绝任意属性值中的 WXML/HTML 标签，
+  不能只检查 `<slot />`；隔离构建和全工程构建后都检查实际生成文件。
+- 人工验证：微信开发者工具重新编译，确认相关分包无 WXML 编译错误并能进入页面。
+- 关联文件/脚本：`validate_taro2_wxml_bindings.py`、本文件 §1、§19、§21、
+  `references/validation/delivery-validation.md`。
+
 ## 9. 脏源/空映射仍继续生成业务代码
 
 - 现象：`source-analysis` 仍是 `incomplete-source`/`truncated=true`，或 `mapping_inventory` 只是空分类桶，却已写出页面 JSX/Store；最终没有 `conversion-report.md`，或审计时才发现无法评分。
@@ -668,7 +685,7 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：无报错；表现为「选项直接展示，无弹框」。
 - 共性根因：mapping 只看到回调（`onTimeChanged(index)`）和选项数据（今日/7天/30天），没分析它前面的**交互状态机**（`showTimeModal` 布尔状态 + `Modal`/`PopView` 弹层 + 触发器 `onClick` 切换状态），把「弹框选择」降级成「静态平铺」。属 §14（业务交互在分级阶段被降档，Gate B 漏检）+ §25（源端有交互/滑动契约，目标用静态行替代）的典型。
 - 错误过程：读源发现 `onTimeChanged` + 三个选项 → 直接生成三个静态 tab + 点击切换 → 编译/lint 全过 → 交互形态从弹框变平铺。
-- 正确过程：mapping 必须把交互当成**契约**映射，不只映射数据/回调：识别源端交互形态（弹框/下拉/抽屉/轮播/长按/拖拽），在目标用等价交互承接——小程序里 `Modal+PopView` 下拉 → 单触发器 + 绝对定位下拉弹层（或 `Taro.showActionSheet` 平台适配，但需在 mapping 标注为降级）。交互形态变更必须在 mapping/report 显式记录，不得静默降级。
+- 正确过程：mapping 必须把交互当成**契约**映射，不只映射数据/回调：识别源端交互形态（弹框/下拉/抽屉/轮播/长按/拖拽），在目标用等价交互承接——小程序里 `Modal+PopViewSelect` 下拉 → 单触发器 + 透明遮罩 + 绝对定位锚定菜单。只有源端本身是 ActionSheet 时才允许 `Taro.showActionSheet`；不得把 anchored-popover 以“平台适配”为名静默改成底部 sheet。
 - 可自动校验：analyzer 检测源 View 含 `Modal`/`PopView`/`showXxxModal`/`Dialog` 等弹层状态时，要求目标对应节点标注弹层实现；目标若把同组选项平铺为静态行且无弹层状态，告警。
 - 人工验证：逐个交互点对照源端形态，确认弹框/下拉/轮播等契约未被静默降级为静态平铺。
 - 关联专章/脚本：§14（交互降档 Gate B 漏检）、§25（滑动/契约近义词）、`references/mapping/interaction-parity.md`。
@@ -692,7 +709,7 @@ handleHeaderEntranceTap = (e) => {
 - 报错/日志关键词：`未找到对应page！`；`pagesRoute.hasOwnProperty(url)` 为 false；无编译/白屏报错。
 - 共性根因：知识库路由章（`mapping-rules.md` §10.2、`miniapp-framework.md` §11、本文件 §14）只写了路由「该用谁」（reuse helper > adapter > 裸 Taro）和「合同收集」（destination/open_helper/reuse_evidence），**没有写 `navigateToPage` 自身的调用契约**——它按 `pagesRoute` 的 **key** 查表（`hasOwnProperty(url)`），query 走第 2 个 `params` 参数。转换时遵循「用 helper」却把完整路径 `pagesRoute.webview + '?url=...'` 当 `option.url` 传入，`hasOwnProperty` 判否，落进 `else` 的 toast 分支，所有导航静默失败。属「项目 adapter 调用契约缺失」类。
 - 错误过程：`navigateToPage({ url: pagesRoute.webview + '?url=' + encodeURIComponent(target) })` —— `url` 是完整路径而非 key。
-- 正确过程：打开 WebView 承载外部 H5 时，用项目通用写法 `Taro.navigateTo({ url: pagesRoute.webview + '?url=' + encodeURIComponent(target) })`（全项目 `pages/wxme`、`store/guide.js`、`utils/common_utils.js` 一致）；若用 `navigateToPage`，则 `option.url` 必须是 `pagesRoute` 的 key（如 `'webview'`），query 走第 2 个 `params` 参数。详见 `miniapp-framework.md` §11「`navigateToPage` / `redirectToPage` 调用契约」。
+- 正确过程：普通第三方 H5 可用 `Taro.navigateTo({ url: pagesRoute.webview + '?url=' + encodeURIComponent(target) })`；内部相册 H5 另须遵守 §40.2 的登录态 WebView 合同。若用 `navigateToPage`，则 `option.url` 必须是 `pagesRoute` 的 key（如 `'webview'`），query 走第 2 个 `params` 参数。详见 `miniapp-framework.md` §11。
 - 可自动校验：扩展 `validate_pre_delivery.py` / 新增 `validate_route_calls.py`，扫描 store/页面中对 `navigateToPage(/redirectToPage)(` 的调用，断言 `option.url` 是 `pagesRoute` 的已知 key（非 `/` 开头、非含 `?`、`pagesRoute.hasOwnProperty(url)` 为真）；命中完整路径则报错。
 - 人工验证：对每个 required 导航入口各抽测一条真实跳转，确认进入目标页而非弹 toast。
 - 关联专章/脚本：`references/miniapp/miniapp-framework.md` §11（`navigateToPage` 调用契约）、`references/mapping/mapping-rules.md` §10.2（导航操作）、§14（领域路由未进 routes）、`scripts/validate_pre_delivery.py`。
@@ -742,7 +759,74 @@ handleHeaderEntranceTap = (e) => {
 - 人工验证：DevTools 选中自定义组件标签与内部根节点，分别查看 computed width/height/flex；同视口叠图比较中心轴、上下留白和文字基线。
 - 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1、`references/miniapp/miniapp-framework.md` §9.1、`scripts/analyze_source_semantics.py`、`scripts/targeted_taro_build.py`。
 
-## 40. 新问题记录模板
+## 40. 共性：存在性检查误当语义与运行时可见性证明
+
+- 现象：mapping、JSX、class、图片节点都“存在”，构建也成功，但静态资源未显示、远程图片
+  替换了源本地文件、子组件尺寸归零，或筛选/分组/排序后的内容和顺序改变。
+- 流水线断点：资源符号解析 → 边界 mapping → pre-delivery 语义合同 → 编译组件样式域。
+- 共性根因：检查只证明 token/节点存在，没有继续证明终端资源身份、组件宿主/样式作用域和
+  数据变换语义；宽泛 `covered_by_boundary=implemented` 又吞掉了原子差异。
+- 正确过程：常量/getter 解析到 URL/icon/file → inherited asset 保留原子策略 → 本地资源做
+  字节核对/等价 URL 明示证据 → 复杂集合函数按谓词/分组键/排序字段见证核对 → 编译图同时检查
+  静态 class 与父 JS 传入、子 WXML 动态消费的 `className`。
+- 效率边界：全部检查复用已加载源码或已有编译产物，线性扫描并按输入 hash 缓存；只有命中
+  复杂集合变换才启用语义见证，不增加构建次数或普通页面 runtime 场景。
+- 关联脚本：`analyze_kuikly_page.py`、`analyze_source_semantics.py`、
+  `resolve_conversion_plan.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`。
+
+## 40.1 中文业务文案被拼进 CSS class，Taro 成功但微信 WXSS 编译失败
+
+- 现象：Taro 输出“编译成功”，微信开发者工具随后报 `[ WXSS 文件编译错误]`、
+  `unexpected �`；错误字节正好位于 `.tag-任务`、`.status-待处理` 等选择器的首个中文字符。
+- 流水线断点：目标实现 → 源样式预检 → 编译 WXSS 递归门禁。
+- 报错/日志关键词：`WXSS 文件编译错误`、`unexpected �`、`U+FFFD`、非 ASCII class/id。
+- 共性根因：把接口或资源中的可见中文直接拼成 `className`，并在 SCSS 中声明对应中文选择器。
+  Sass/Taro 可以原样输出 UTF-8 WXSS，但当前微信 WXSS 编译器不可靠地处理此类标识符，常把首字节
+  报成替换字符。Taro 构建绿色只证明生成成功，不证明 DevTools 已接受 WXSS。
+- 错误过程：`className={`tag-${categoryName}`}` 配合 `.tag-任务`；只检查文件存在、样式作用域和
+  Taro 退出码，没有检查实际 WXSS 的编码与选择器字节。
+- 正确过程：显示文案保持中文，样式标识通过显式业务映射转为稳定 ASCII，例如
+  `任务 → is-task`、`库存 → is-inventory`、`客户 → is-customer`；未知值走源端默认样式。
+- 可自动校验：`validate_pre_delivery.py` 严格解码 SCSS/CSS 并拒绝非 ASCII class/id、U+FFFD；
+  `targeted_taro_build.py` 对递归组件图中的每个 WXSS 重复检查 UTF-8、U+FFFD 和选择器标识。
+- 人工验证：在微信开发者工具中清缓存重编译，确认分包无 WXSS 编译错误；业务中文仍作为节点文本显示。
+- 关联专章/脚本：`validate_pre_delivery.py`、`targeted_taro_build.py`、
+  `references/validation/delivery-validation.md`。
+
+## 40.2 内部相册 H5 误走普通 WebView，所有点击触发公众号 OAuth 身份弹框
+
+- 现象：工作台页面能显示，但销售单、数据卡、常用应用、收款码、交易设置等入口点击后都出现
+  “无法获取用户身份；当前微信号未绑定为公众号网页开发者”的弹框。
+- 流水线断点：路由证据收集 → 项目 adapter 选择 → 真实登录态运行验证。
+- 共性根因：`${getNetBaseUrl()}/static/index.html#...` 是相册内部 H5，需要小程序 WebView 等待登录并
+  注入 token。转换器只按“这是 H5”选择了普通 `/package-album/pages/webview/index`，该页面只解码 URL，
+  不建立相册登录态；H5 随后回退微信公众号 OAuth。于是每个共用该 router 的点击都出现同一身份弹框，
+  与按钮自身业务无关。
+- 正确过程：内部 H5 复用 `/package-increase/pages/webview/index?encodeToken=0&url=...` 或等价已验证
+  adapter；普通第三方网页才走 `pagesRoute.webview`。目标位于独立分包时禁止 import 另一个分包的 JS，
+  应复用主包 adapter，或导航到对方公开 page 合同。已有原生小程序页（如“全部应用”）优先直接复用。
+- 可自动校验：`validate_taro2_source.py` 同文件命中 `getNetBaseUrl + static/index.html + pagesRoute.webview`
+  即失败，并拒绝 `kuikly-page` 直接 import `@/package-*` 分包 JS。
+- 人工验证：以真实登录账号分别点击一条原生 page 路由和一条内部 H5 路由，确认不进入公众号 OAuth。
+- 关联专章/脚本：`miniapp-framework.md` §11、`mapping-rules.md` §10.2、
+  `scripts/validate_taro2_source.py`。
+
+## 40.3 页面 SCSS 试图给子自定义组件提层，选择器隔离导致 Header 被背景盖住
+
+- 现象：Header 的 JSX、WXML、WXSS 都存在，构建无错误，但页面顶部标题和操作入口整块不可见；其后内容
+  正常显示。
+- 流水线断点：组件边界 mapping → 样式作用域 → 真实层叠/视觉验收。
+- 共性根因：页面写 `.page > .child-inner { position:relative; z-index:1 }`，但微信 WXML 中页面直接子节点是
+  自定义组件标签，`.child-inner` 位于组件隔离的内部 WXML，页面选择器不会命中。若同级又有
+  `position:absolute; z-index:0` 的大背景图，未定位的组件内容会被背景所在层叠上下文盖住。
+- 正确过程：定位、层级、尺寸等组件边界责任写在组件本地 `:host` 或内部根节点；不要把父页选择器当作
+  子组件内部 class 的证据。针对绝对背景 + 自定义 Header，递归检查 Header 根的 `position/z-index`。
+- 可自动校验：组件图记录跨边界 `host_layout_contract`；页面选择器若引用只存在于子组件 WXML 的 class，
+  不计入覆盖证据并告警。
+- 人工验证：DevTools 同时检查自定义组件宿主、内部根节点和背景图的 computed position/z-index。
+- 关联专章/脚本：§39、`miniapp-framework.md` §9.1、`targeted_taro_build.py`。
+
+## 41. 新问题记录模板
 
 后续新增问题按这个格式追加。**必须先抽象共性根因**（漏源码条件 / 自创无源 UI / VM 有数据但 View 不渲染却凭空捏造 / 合同空臆造 / 分级漏 required / 交互契约降档为静态平铺 / 共用泛化样式覆盖源端逐组件几何 / 项目 adapter 调用契约缺失（如 navigateToPage 误传完整路径） / Taro2 编译作用域 / UI 树扁平 / DTO 字段臆造 等），禁止把单页产品句写成 Skill 全局规则。页面特例只进该页 mapping/report。
 
@@ -769,6 +853,8 @@ handleHeaderEntranceTap = (e) => {
 - 根因：**微信自定义组件默认样式隔离**（平台语法/运行时约束，见 `miniapp-framework.md` §9.1）。父自定义组件 WXSS 不进入子组件内部；`addGlobalClass` 主要解决 app/page 全局类，不是任意父组件样式继承。`@extend` 也救不了隔离。
 - 错误写法：页面写 `.business-data-view { color:#fff }`，组件 JSX `className='business-data-view'`，组件类无 `options.addGlobalClass`。
 - 正确写法：组件内部 class 优先由组件自带并 `import './index.scss'`；确需 page/app 全局类时再声明并验证 `addGlobalClass`。父自定义组件样式不得作为子内部 class 的交付证据。
-- 可自动校验：`targeted_taro_build.py` 递归组件图比较子 WXML、子 WXSS 与父自定义组件 WXSS；子 WXML 使用、只在父 WXSS 定义而未在子 WXSS 定义的 class 立即失败。
+- 可自动校验：`targeted_taro_build.py` 递归组件图比较子 WXML、子 WXSS 与父自定义组件 WXSS；
+  同时识别父编译 JS 静态传入、子 WXML 通过 `className` 动态消费的 class。任一 class 只在父
+  WXSS 定义、未进入子 WXSS 时立即失败。
 - 人工验证：DevTools 抽查经营数据白字、销售单五列横排、金刚区白底卡片；与 Kuikly 同视口对比。
 - 关联文件/脚本：`references/miniapp/miniapp-framework.md` §9.1 / §16.3、`references/mapping/conversion-pitfalls.md`、工程 `package-increase/pages/business-report/components/*`。

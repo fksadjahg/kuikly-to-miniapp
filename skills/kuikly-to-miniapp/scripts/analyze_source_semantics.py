@@ -32,6 +32,18 @@ FUN_RE = re.compile(
 GETTER_RE = re.compile(
     r"\bval\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*(?P<type>[A-Za-z0-9_<>,.?]+))?\s*get\(\)\s*=\s*(?P<expr>[^\n]+)"
 )
+SIMPLE_VALUE_RE = re.compile(
+    r"(?m)^\s*(?:(?:private|internal|protected|public)\s+)?(?:const\s+)?val\s+"
+    r"(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[^=\n]+)?=\s*(?P<expr>[^\n]+)"
+)
+STATIC_SYMBOL_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Z0-9_]*")
+LOCAL_ASSET_CALL_RE = re.compile(
+    r"ImageUri\.(?P<kind>pageAssets|commonAssets)\s*\(\s*[\"'](?P<name>[^\"']+)[\"']"
+)
+LOCAL_ASSET_SYMBOL_CALL_RE = re.compile(
+    r"ImageUri\.(?P<kind>pageAssets|commonAssets)\s*\(\s*"
+    r"(?P<symbol>(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Z0-9_]*)"
+)
 ASSIGN_RE = re.compile(r"\b(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?P<op>=|\+=|-=|\*=|/=)")
 COLLECTION_WRITE_RE = re.compile(r"\b(?P<name>[A-Za-z_][A-Za-z0-9_]*)\.(?P<op>add|addAll|clear|remove|removeAt|set|put|putAll)\s*\(")
 NETWORK_RE = re.compile(r"\b(?P<call>getRequest|postRequest|postFormRequest|requestGet|requestPost|httpRequest|elegantNetWorkRequest)\s*\((?P<args>[^)]*)\)")
@@ -562,6 +574,49 @@ def state_dependencies(expr, state_names):
     return sorted(name for name in state_names if re.search(rf"\b{re.escape(name)}\b", expr))
 
 
+def semantic_witnesses(body):
+    """Extract cheap, high-signal witnesses for collection-transform parity checks."""
+    operations = sorted(set(re.findall(
+        r"\.(filter|filterNot|sortedBy|sortBy|groupBy|distinctBy|distinct)\b", body
+    )))
+    witnesses = []
+    for collection_match in re.finditer(
+        r"\.(?:filter|filterNot|any|all|none)\s*\{(?P<body>[^}]*)\}", body
+    ):
+        for match in re.finditer(
+            r"\b(?:it|item|left|right|value|friend)\.([A-Za-z_][A-Za-z0-9_]*)\s*"
+            r"(==|!=|>=|<=|>|<)\s*(-?\d+(?:\.\d+)?)", collection_match.group("body")
+        ):
+            witnesses.append({
+                "kind": "numeric-predicate", "field": match.group(1),
+                "operator": match.group(2), "value": match.group(3),
+            })
+    aliases = {
+        match.group(1): match.group(2)
+        for match in re.finditer(
+            r"\bval\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"
+            r"(?:it|item|value|friend)\.([A-Za-z_][A-Za-z0-9_]*)", body
+        )
+    }
+    for alias, field in aliases.items():
+        if re.search(rf"\b{re.escape(alias)}\s*\[\s*0\s*\]", body):
+            witnesses.append({"kind": "first-character", "field": field})
+    for match in re.finditer(
+        r"\.(?:sortedBy|sortBy)\s*\{[^}]*?\.([A-Za-z_][A-Za-z0-9_]*)", body
+    ):
+        witnesses.append({"kind": "sort-field", "field": match.group(1)})
+    unique = {json.dumps(item, sort_keys=True): item for item in witnesses}
+    return {
+        "collection_operations": operations,
+        "witnesses": list(unique.values()),
+        "requires_target_check": bool(unique) and (
+            len(operations) >= 2
+            or "groupBy" in operations
+            or any(item["kind"] == "first-character" for item in unique.values())
+        ),
+    }
+
+
 def extract_computed(sources, functions, state_items):
     state_names = {item["name"] for item in state_items}
     computed = []
@@ -620,6 +675,7 @@ def extract_computed(sources, functions, state_items):
             "cached": False,
             "has_side_effects": False,
             "status": "confirmed",
+            "semantic_transform": semantic_witnesses(fun["body"]),
             "evidence": fun["evidence"],
         })
     return list({item["id"]: item for item in computed}.values())
@@ -648,6 +704,7 @@ def extract_actions_and_lifecycle(functions, state_items):
             "calls": calls,
             "has_super_call": bool(re.search(r"\bsuper\.", fun["body"])),
             "cleanup_pair": "pageWillDestroy/viewDestroyed" if fun["name"] in {"created", "viewDidLoad", "viewWillLoad"} else "unresolved",
+            "semantic_transform": semantic_witnesses(fun["body"]),
             "evidence": fun["evidence"],
         }
         for state in reads:
@@ -1013,13 +1070,59 @@ def extract_ui_and_lists(sources, functions, state_items):
     )
 
 
-def build_visual_content_inventories(view_tree):
+def build_asset_symbol_table(sources):
+    """Collect uniquely-resolved Kotlin value/getter expressions by terminal symbol."""
+    candidates = defaultdict(set)
+    for source in sources:
+        text = strip_comments(source["text"])
+        for pattern in (GETTER_RE, SIMPLE_VALUE_RE):
+            for match in pattern.finditer(text):
+                candidates[match.group("name")].add(match.group("expr").strip())
+    return {
+        name: next(iter(values))
+        for name, values in candidates.items()
+        if len(values) == 1
+    }
+
+
+def resolve_asset_expression(expression, symbols, max_depth=6):
+    current = str(expression or "unresolved").strip()
+    chain = []
+    seen = set()
+    for _ in range(max_depth):
+        if not STATIC_SYMBOL_RE.fullmatch(current):
+            break
+        symbol = current.rsplit(".", 1)[-1]
+        if symbol in seen or symbol not in symbols:
+            break
+        seen.add(symbol)
+        chain.append(symbol)
+        current = symbols[symbol].strip()
+    return current, chain
+
+
+def collector_asset_matches(collector_assets):
+    index = defaultdict(set)
+    for item in collector_assets or []:
+        if not isinstance(item, dict):
+            continue
+        reference = str(item.get("reference") or "")
+        for value in item.get("matches") or []:
+            path = value.get("path") if isinstance(value, dict) else value
+            if path:
+                index[reference].add(str(path))
+    return index
+
+
+def build_visual_content_inventories(view_tree, sources=None, collector_assets=None):
     """Project visible media/copy from the confirmed UI tree.
 
     These are source inventories, not target decisions. Expressions remain verbatim so
     later mapping can resolve wgRes, pageAssets, CDN and dynamic branches without guessing.
     """
     assets = []
+    symbols = build_asset_symbol_table(sources or [])
+    local_matches = collector_asset_matches(collector_assets)
     copy_matrix = []
     stack = list((view_tree or {}).get("roots") or [])
     while stack:
@@ -1041,7 +1144,10 @@ def build_visual_content_inventories(view_tree):
             for index, item in enumerate(image_inputs):
                 expression = str(item.get("expression") or "unresolved")
                 attribute = str(item.get("attribute") or "")
-                lowered = expression.lower()
+                resolved_expression, resolution_chain = resolve_asset_expression(
+                    expression, symbols
+                )
+                lowered = resolved_expression.lower()
                 if "http://" in lowered or "https://" in lowered:
                     kind = "cdn"
                 elif attribute == "pageAssetPath" or "pageassets" in lowered or "page_assets" in lowered:
@@ -1054,17 +1160,54 @@ def build_visual_content_inventories(view_tree):
                     kind = component.lower()
                 else:
                     kind = "other"
+                asset_call = LOCAL_ASSET_CALL_RE.search(resolved_expression)
+                asset_name = asset_call.group("name") if asset_call else None
+                if asset_call:
+                    kind = "page_assets" if asset_call.group("kind") == "pageAssets" else "common_assets"
+                symbolic_call = LOCAL_ASSET_SYMBOL_CALL_RE.search(resolved_expression)
+                if not asset_name and symbolic_call:
+                    argument, argument_chain = resolve_asset_expression(
+                        symbolic_call.group("symbol"), symbols
+                    )
+                    resolution_chain.extend(argument_chain)
+                    literal = re.fullmatch(r"[\"']([^\"']+)[\"']", argument)
+                    if literal:
+                        asset_name = literal.group(1)
+                        resolved_expression = resolved_expression.replace(
+                            symbolic_call.group("symbol"), argument, 1
+                        )
+                    kind = (
+                        "page_assets" if symbolic_call.group("kind") == "pageAssets"
+                        else "common_assets"
+                    )
+                if not asset_name and attribute in {"pageAssetPath", "commonAssetPath"}:
+                    literal = re.fullmatch(r"[\"']([^\"']+)[\"']", resolved_expression)
+                    asset_name = literal.group(1) if literal else None
+                matches = sorted(local_matches.get(asset_name, set())) if asset_name else []
+                local_path = matches[0] if len(matches) == 1 else None
+                unresolved_static_symbol = (
+                    kind == "other" and bool(STATIC_SYMBOL_RE.fullmatch(resolved_expression))
+                )
+                local_resolution_missing = kind in {"page_assets", "common_assets"} and not local_path
+                status = (
+                    "source-review-required"
+                    if expression == "unresolved" or unresolved_static_symbol or local_resolution_missing
+                    else "source-resolved"
+                )
                 assets.append({
                     "source_id": f"asset.{node_id}.{index}",
                     "ui_node": node_id,
                     "asset_kind": kind,
                     "source_ref": expression,
+                    "resolved_source_ref": resolved_expression,
+                    "resolution_chain": resolution_chain,
+                    "asset_name": asset_name,
                     "source_attribute": attribute or None,
                     "component": component,
-                    "local_path": None,
+                    "local_path": local_path,
                     "local_copy_required": kind in {"page_assets", "common_assets"},
                     "conditions": conditions,
-                    "status": "source-resolved" if expression != "unresolved" else "source-review-required",
+                    "status": status,
                     "source_evidence": [{
                         "path": location.get("path"),
                         "line": item.get("line") or location.get("line"),
@@ -1474,7 +1617,9 @@ def main():
     view_tree, lists, ui_events, ui_edges, visual_constraints = extract_ui_and_lists(
         sources, functions, state
     )
-    asset_inventory, copy_matrix = build_visual_content_inventories(view_tree)
+    asset_inventory, copy_matrix = build_visual_content_inventories(
+        view_tree, sources, collector_analysis.get("assets") or []
+    )
     routes, modules, bus_events, effects, storage_items, capability_edges = extract_routes_modules_events(sources, functions)
     cleanup = build_cleanup(effects, lifecycle)
     execution_edges = lifecycle_edges + request_edges + ui_edges + capability_edges

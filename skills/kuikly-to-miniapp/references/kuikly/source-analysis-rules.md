@@ -361,7 +361,10 @@ UI tree 之外，必须为每个可见区域和复用组件建立可逐项验证
 **`asset_inventory`**（每个可达图像/图标一条）：
 
 - `source_id`、所属 UI 节点、`asset_kind`：`cdn` | `page_assets` | `common_assets` | `iconfont` | `pag` | `other`
-- `source_ref`：文件名、URL、icon key 或 `ImageUri.*` 表达式
+- `source_ref`：UI 节点原始文件名、URL、icon key、常量或 `ImageUri.*` 表达式
+- `resolved_source_ref`、`resolution_chain`：常量/getter 逐跳解析后的终端表达式和符号链；
+  `ImageUri.*(ASSET_NAME)` 的参数常量也必须解析
+- `asset_name` 与唯一 `local_path`：仅本地 page/common asset 填写；Collector 资源清单提供路径证据
 - 是否出现在 `Image` / `ImageSpan` / `WGImage` / `Icon` / `PAG`
 - 本地相对路径（若 `commonMain/assets/<pageId>/...` 可定位；**仅** `page_assets`/`common_assets` 填写；CDN 条填 URL，路径留空）
 - 建议字段 `local_copy_required`：`true` 仅当 `asset_kind`∈{`page_assets`,`common_assets`} 且目标尚无可用路径；CDN 一律 `false`
@@ -379,6 +382,8 @@ UI tree 之外，必须为每个可见区域和复用组件建立可逐项验证
 Gate A 一致性规则：
 
 - 入口可达树含 `Image/WGImage/Icon/PAG/APNG/Video` 时，`asset_inventory` 为空即失败。
+- 可见静态资源符号仍为 `asset_kind=other`，或 page/common asset 无唯一 `local_path` 时失败；
+  动态接口图片字段可保持 `other`，但必须保留字段来源。
 - 入口可达树含 `Text/RichText/Link` 或 `content_inputs` 时，`copy_matrix` 为空即失败。
 - 清单必须覆盖默认分支和空文案；不能以“已有 visual constraints”替代。
 

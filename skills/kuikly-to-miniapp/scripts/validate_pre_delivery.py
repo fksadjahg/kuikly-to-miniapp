@@ -22,6 +22,10 @@ NON_PX_LENGTH_LITERAL_RE = re.compile(
     r"(?P<unit>rem|em|vw|vh|vmin|vmax|pt|pc|cm|mm|in|ex|ch)\b",
     re.I,
 )
+STYLE_COMMENT_OR_STRING_RE = re.compile(
+    r"/\*[\s\S]*?\*/|//[^\n]*|'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\""
+)
+STYLE_CLASS_OR_ID_RE = re.compile(r"[.#](?P<name>(?:\\.|[\w-])+)")
 
 BABEL_SCAN = r"""
 const fs = require('fs');
@@ -164,6 +168,53 @@ def validate_px_only(root: Path, targets: list[Path], errors: list[str]) -> None
                 f"Forbidden non-PX length literal in {path}:{line}: "
                 f"{match.group(0)!r}; use an equivalent uppercase PX value"
             )
+
+
+def validate_style_encoding_and_selectors(root: Path, targets: list[Path], errors: list[str]) -> None:
+    """微信 WXSS 对编码和选择器比 Sass 更严格，源码阶段先拒绝已知晚失败写法。"""
+    files: set[Path] = set()
+    for target_arg in targets:
+        target = absolute(root, target_arg)
+        if not target.exists():
+            continue
+        if target.is_file() and target.suffix in {".scss", ".css"}:
+            files.add(target)
+        elif target.is_dir():
+            files.update(
+                path.resolve()
+                for path in target.rglob("*")
+                if path.is_file() and path.suffix in {".scss", ".css"}
+            )
+    for path in sorted(files):
+        raw = path.read_bytes()
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            errors.append(
+                f"Invalid UTF-8 stylesheet {path} at byte {exc.start}; WeChat WXSS "
+                "compilation will fail"
+            )
+            continue
+        replacement = text.find("\ufffd")
+        if replacement >= 0:
+            line = text.count("\n", 0, replacement) + 1
+            errors.append(
+                f"Unicode replacement character in stylesheet {path}:{line}; restore "
+                "the original character or replace it with an ASCII-safe identifier"
+            )
+        masked = STYLE_COMMENT_OR_STRING_RE.sub(
+            lambda match: " " * len(match.group(0)),
+            text,
+        )
+        for match in STYLE_CLASS_OR_ID_RE.finditer(masked):
+            name = match.group("name")
+            if any(ord(char) > 127 for char in name):
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"Non-ASCII CSS class/id in {path}:{line}: {match.group(0)!r}; "
+                    "keep visible copy in data/text but map style identifiers to stable "
+                    "ASCII names before Taro emits WXSS"
+                )
 
 
 def validate_maintainability_comments(files: list[Path], errors: list[str]) -> None:
@@ -492,6 +543,7 @@ def main() -> int:
             targets.append(entry)
     files = collect_sources(root, targets, errors)
     validate_px_only(root, targets, errors)
+    validate_style_encoding_and_selectors(root, targets, errors)
     validate_maintainability_comments(files, errors)
     validate_taro2_source_preflight(files, errors)
     eslint_result = validate_eslint(root, files, errors, apply_fixes=not args.no_eslint_fix)

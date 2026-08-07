@@ -602,6 +602,9 @@ Taro/微信会在父布局与组件内部根节点之间增加自定义组件宿
 - **禁止**把已是 `https://` 的图标「为了统一」拷进 `pages/<slug>/assets/`。
 
 每条资产 mapping 必填：`source_id`、`asset_kind`（cdn/page_assets/common_assets/iconfont/pag）、`source_ref`、`target`、`mapping_level`、视觉验证。`asset_kind=cdn` 的 `target` 必须是 URL 或已有 CDN 常量引用，不得是新建本地相对路径。
+若 `source_ref` 是 Kotlin 常量/getter，mapping 同时保留 `resolved_source_ref/resolution_chain`。
+本地资源默认 `mapping_strategy=copy-local` 并在交付前按 SHA-256/字节内容核对；改用工程等价 URL
+必须显式写 `reuse-equivalent-url`、目标 URL 和等价证据，不能只因文件名/视觉用途相近而替换。
 
 检索顺序（**仅** `page_assets` / `common_assets`）：源 `commonMain/assets/<pageId>/` → 目标工程同名/`require` 路径 → 工程已有**等价 CDN URL**（优先复用 URL，不落盘）→ H5 同源本地文件 → 仍无则 `manual`/`degraded`。CDN 源项跳过拷贝检索，直接写 URL。
 
@@ -774,7 +777,7 @@ Taro/微信会在父布局与组件内部根节点之间增加自定义组件宿
 1. 每个用户可点入口在 Gate B required 集内，且 `target_contract` 含 `destination` + `open_helper` + `reuse_evidence`（或书面 unsupported）。
 2. Prefer 打开同业务已有实现核对契约，再 reuse/project-adapter；禁止在 pending 时手写 fallback path。
 3. Gate C / 人工：对 required 导航与主弹层各抽测一条真实跳转。
-4. 选用 `route_utils` 的 `navigateToPage/redirectToPage` 时，`target_contract` 必须记录其调用契约：`option.url` 是 `pagesRoute` 的 key（非完整路径），query 走第 2 个 `params`；打开 WebView 承载外部 H5 用 `Taro.navigateTo({ url: pagesRoute.webview + '?url=' + encodeURIComponent(target) })`。详见 `references/miniapp/miniapp-framework.md` §11「`navigateToPage` 调用契约」。
+4. 选用 `route_utils` 的 `navigateToPage/redirectToPage` 时，`target_contract` 必须记录其调用契约：`option.url` 是 `pagesRoute` 的 key（非完整路径），query 走第 2 个 `params`。普通第三方 H5 可走 `pagesRoute.webview`；`${getNetBaseUrl()}/static/index.html#...` 形式的内部相册 H5 必须走带小程序身份注入的 `/package-increase/pages/webview/index?encodeToken=0` 合同，禁止用普通 WebView 触发公众号 OAuth。详见 `references/miniapp/miniapp-framework.md` §11。
 
 ### 10.3 页面通信
 
@@ -933,6 +936,8 @@ helper/createAttr/局部 state 重复映射到页面文件。边界合同至少�
 内部条目保留 `source_id/source_evidence`，并用 `covered_by_boundary` 引用边界。若内部
 能力跨越边界、改变页面路由/全局状态/平台能力，必须提升为页面直接 mapping。Gate C
 仍逐项核对所有 source IDs。
+资产是边界压缩的例外：可继续 `covered_by_boundary`，但自身必须保留原子资产合同
+`source_ref/asset_kind/mapping_strategy`；这不创建额外实现任务，只让 Gate B/C 能独立核验文件或 URL。
 
 ViewModel/Model/Helper/Repository 可使用 owner contract，最少声明
 `planned_target/public_api/state/requests/effects/consumers/error_settle/covered_source_ids`。
@@ -964,12 +969,14 @@ ViewModel/Model/Helper/Repository 可使用 owner contract，最少声明
 | lifecycle | 页面和所有自定义组件生命周期 |
 | params | 普通 query、别名、scene、编码和默认值 |
 | state | observable、collection、computed、ViewModel、共享范围 |
+| data-shape | 动态一级区域的数据源形态、normalization、empty/populated；仅命中时补 array-like、serialized-json/malformed |
 | components | 全部内置/WG/ComposeView/native view |
 | UI | 根布局、分区、条件、列表、弹层、状态视图 |
 | events | click、input、scroll、gesture、visibility、ref |
 | methods | helper、格式化、异步、timer、debounce |
 | network | URL、method、params、response、error、timeout、auth |
 | routes | 打开、关闭、回传、H5、tab、小程序间跳转 |
+| adapter-class | 弹层 kind/anchor/placement 与 WebView destination kind/identity strategy；只为命中能力建立 |
 | modules | bridge、storage、file、media、permission、share |
 | assets | image、font、PAG/APNG、video、file/CDN；含 `asset_inventory`（cdn/page_assets/iconfont/pag 分类） |
 | copy | `copy_matrix` 全分支可见文案（含默认支、颜色、附属 UI） |
@@ -1001,6 +1008,7 @@ ViewModel/Model/Helper/Repository 可使用 owner contract，最少声明
 17. 维护性注释门禁通过：文件级来源说明存在，生命周期、业务 action、请求收口、事件时序、adapter/normalizer、imperative ref、复杂 render helper 和平台兼容代码均有职责或约束注释；不存在只复述语法的噪声注释。
 18. **视觉保真 §7.4**：`asset_inventory` 中每个 pageAssets/CDN/iconfont/pag 均有非 Text 降级目标（或书面 degraded）；**CDN 目标为 URL 且未落盘，仅本地源可 copy-local**；`copy_matrix` 每支含默认态已实现；目标无未接受的 `extra-ui`（如无源「没有更多了」）。
 19. 交互合同门禁通过：每个 required 用户入口均有完整 trigger、guard、有序 action、结束分支、可见结果、导航/回传语义、目标证据和运行 case；能力点 mapping 齐全但行为链断裂仍判失败。
+20. 动态一级区域在 empty/populated 及实际命中的 array-like/serialized-json/malformed 场景下保持源码可见性；弹层与 WebView 已按能力族选择 adapter，未用“能弹/能跳”替代形态和身份等价。
 
 ### 15.3 自定义组件处理流程
 

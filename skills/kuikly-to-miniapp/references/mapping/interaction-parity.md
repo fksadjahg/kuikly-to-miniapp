@@ -72,6 +72,7 @@
         "return_behavior": "none",
         "failure_behavior": "source-equivalent feedback"
       },
+      "presentation": null,
       "target_contract": {
         "handler": "handleInviteClick",
         "state_owner": "pageStore",
@@ -94,6 +95,11 @@
 
 字段允许增加，不允许删除 required 语义。无导航的交互使用 `"navigation": null`。空数组表示已确认该分支无动作；`"unresolved"`、缺字段或含糊自然语言表示尚未确认。
 
+源调用方命中 PopViewSelect/PopOver/ActionSheet/Modal 时，`presentation` 不能为 null，必须记录
+`kind/anchor/placement/mask/dismissal/target_adapter`。`kind=anchored-popover` 不得用底部 sheet
+通过。`navigation.mode=webview` 时还必须记录 `destination_kind/identity_strategy/target_adapter`；
+内部鉴权 H5 不得把普通 WebView 或公众号 OAuth 当作等价身份策略。未命中这两类风险的合同不增加字段。
+
 ## 4. 四道交互门禁
 
 ### Gate I1 — 入口覆盖
@@ -112,6 +118,7 @@ python3 scripts/interaction_contracts.py validate \
 ```
 
 required 合同必须有 trigger、guards、ordered actions、完整 branches、observable results；导航合同还必须有 destination、mode、open helper、params、返回和失败语义。`source-review-required`、`unresolved` 会阻断生成。
+弹层/WebView 风险命中时，presentation 或 adapter 分类的任一 unresolved 同样阻断生成。
 
 I2 不接受“结构存在但语义为空”的合同：`ordered_actions` 与 `observable_results` 必须
 非空；`TODO`、`TBD`、`placeholder`、`handle event` 等占位文本一律失败。源端确认无

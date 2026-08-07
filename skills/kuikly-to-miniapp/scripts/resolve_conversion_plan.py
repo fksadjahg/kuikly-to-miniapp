@@ -248,14 +248,39 @@ def deterministic_contract(entry: dict, source: dict, target_dir: str) -> tuple[
     elif category == "asset":
         target = f"{target_dir}/index.jsx"
         source_ref = source.get("source_ref") or source.get("reference")
+        resolved_ref = source.get("resolved_source_ref") or source_ref
+        asset_kind = source.get("asset_kind") or "other"
+        local_path = source.get("local_path")
         if not resolved(source_ref):
             blockers.append(f"{source_id}: asset source_ref unresolved")
-        if not is_static_value(source_ref):
-            blockers.append(f"{source_id}: dynamic asset has no resolved target source")
+        strategy = "runtime-field"
+        target_asset = resolved_ref
+        if asset_kind in {"page_assets", "common_assets"}:
+            strategy = "copy-local"
+            if not local_path:
+                blockers.append(f"{source_id}: local asset has no uniquely resolved local_path")
+                target_asset = "unresolved"
+            else:
+                target_asset = f"{target_dir}/assets/{Path(str(local_path)).name}"
+        elif asset_kind == "cdn":
+            strategy = "direct-url"
+        elif asset_kind == "iconfont":
+            strategy = "iconfont-map"
+        elif re.fullmatch(
+            r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Z0-9_]*",
+            str(resolved_ref or ""),
+        ):
+            blockers.append(f"{source_id}: static asset symbol has no terminal resolution")
         contract.update({
             "source_ref": source_ref,
-            "asset_kind": source.get("asset_kind") or "other",
-            "copy_local": bool(source.get("local_copy_required")),
+            "resolved_source_ref": resolved_ref,
+            "resolution_chain": source.get("resolution_chain") or [],
+            "asset_kind": asset_kind,
+            "asset_name": source.get("asset_name"),
+            "local_path": local_path,
+            "mapping_strategy": strategy,
+            "target_asset": target_asset,
+            "copy_local": strategy == "copy-local",
         })
     elif category == "copy":
         branches = source.get("branches") or []
@@ -346,6 +371,46 @@ def deterministic_contract(entry: dict, source: dict, target_dir: str) -> tuple[
     }, blockers
 
 
+def inherited_boundary_contract(entry: dict, target_dir: str) -> dict:
+    """Keep every compacted child auditable without duplicating its boundary task."""
+    boundary_id = str(entry.get("covered_by_boundary") or "")
+    inherited_target = f"{target_dir}/index.jsx"
+    return {
+        **entry,
+        "mapping_level": "composed",
+        "target": inherited_target,
+        "status": "inherited",
+        "decision": "implemented by preserved boundary contract",
+        "verification": ["covered-by-reviewed-boundary"],
+        "target_contract": {
+            "planned_target": inherited_target,
+            "source_id": entry.get("source_id"),
+            "covered_by_boundary": boundary_id,
+        },
+    }
+
+
+def merge_reviewed_interaction_contracts(generated: dict, reviewed: dict) -> dict:
+    """Overlay only explicit human-reviewed facts onto regenerated contracts."""
+    reviewed_by_id = {
+        item.get("interaction_id"): item
+        for item in reviewed.get("interactions") or []
+        if (item.get("source_review") or {}).get("status") == "reviewed"
+    }
+    review_fields = (
+        "guards", "ordered_actions", "branches", "observable_results",
+        "navigation", "presentation", "source_review",
+    )
+    for contract in generated.get("interactions") or []:
+        manual = reviewed_by_id.get(contract.get("interaction_id"))
+        if not manual:
+            continue
+        for field in review_fields:
+            if field in manual:
+                contract[field] = manual[field]
+    return generated
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-analysis", required=True)
@@ -410,11 +475,17 @@ def main() -> None:
     resolved_entries = []
     for entry in draft.get("mapping_inventory") or []:
         if entry.get("covered_by_boundary"):
-            resolved_entries.append({
-                **entry,
-                "status": "inherited",
-                "decision": "implemented by preserved boundary contract",
-            })
+            inherited = inherited_boundary_contract(entry, target_rel)
+            # Boundary compaction keeps planning fast, but a visible asset still needs a
+            # per-source atomic disposition so a broad "visual boundary implemented"
+            # claim cannot hide a missing or substituted file.
+            if entry.get("category") == "asset":
+                source = source_objects.get(entry["source_id"], {})
+                atomic, entry_blockers = deterministic_contract(entry, source, target_rel)
+                inherited["target_contract"] = atomic.get("target_contract") or {}
+                inherited["decision"] += "; preserve atomic asset mapping obligation"
+                blockers.extend(entry_blockers)
+            resolved_entries.append(inherited)
             continue
         source = source_objects.get(entry["source_id"], {})
         resolved_entry, entry_blockers = deterministic_contract(entry, source, target_rel)
@@ -470,6 +541,11 @@ def main() -> None:
             planning_blockers.append(message)
 
     interactions = read_json(draft_interactions)
+    reviewed_interactions = work_dir / "interaction-contracts.draft.json"
+    if reviewed_interactions.is_file():
+        interactions = merge_reviewed_interaction_contracts(
+            interactions, read_json(reviewed_interactions)
+        )
     for contract in interactions.get("interactions") or []:
         actions = contract.get("ordered_actions") or []
         results = contract.get("observable_results") or []

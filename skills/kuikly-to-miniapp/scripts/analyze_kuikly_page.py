@@ -48,6 +48,14 @@ DIRECTIVE_RE = re.compile(r"\b(vif|velseif|velse|vbind|vfor|vforIndex|vforLazy|r
 ASSET_RE = re.compile(
     r'(?:ImageUri\.(?:commonAssets|pageAssets)|commonAssetPath[ \t]*=|pageAssetPath[ \t]*=|src[ \t]*\()[ \t]*\(?[ \t]*"([^"\r\n]+)"'
 )
+ASSET_SYMBOL_RE = re.compile(
+    r"ImageUri\.(?:commonAssets|pageAssets)\s*\(\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?P<name>[A-Z][A-Z0-9_]*)"
+)
+STRING_CONSTANT_RE = re.compile(
+    r"(?m)^\s*(?:(?:private|internal|protected|public)\s+)?(?:const\s+)?val\s+"
+    r"(?P<name>[A-Z][A-Z0-9_]*)\s*(?::\s*String)?\s*=\s*[\"'](?P<value>[^\"']+)[\"']"
+)
 URL_RE = re.compile(r'"(https?://[^"\s]+)"')
 STANDARD_TYPES = {
     "String", "Int", "Long", "Float", "Double", "Boolean", "List", "MutableList",
@@ -1128,6 +1136,16 @@ def aggregate_analysis(source_files, metadata):
         "directives": set(), "assets": set(), "urls": set(),
     }
     flags = defaultdict(bool)
+    constant_values = defaultdict(set)
+    for item in source_files:
+        path = Path(item["path"])
+        text = strip_comments(metadata[path]["text"])
+        for match in STRING_CONSTANT_RE.finditer(text):
+            constant_values[match.group("name")].add(match.group("value"))
+    unique_constants = {
+        name: next(iter(values)) for name, values in constant_values.items()
+        if len(values) == 1
+    }
     for item in source_files:
         path = Path(item["path"])
         text = strip_comments(metadata[path]["text"])
@@ -1142,6 +1160,11 @@ def aggregate_analysis(source_files, metadata):
         aggregate["network_calls"].update(NETWORK_RE.findall(text))
         aggregate["directives"].update(DIRECTIVE_RE.findall(text))
         aggregate["assets"].update(ASSET_RE.findall(text))
+        aggregate["assets"].update(
+            unique_constants[match.group("name")]
+            for match in ASSET_SYMBOL_RE.finditer(text)
+            if match.group("name") in unique_constants
+        )
         aggregate["urls"].update(URL_RE.findall(text))
         flags["has_event_bus_usage"] |= any(token in text for token in ("wgEvent", "NotifyModule", "addNotify", "postNotify"))
         flags["has_async_logic"] |= any(token in text for token in ("async {", "suspend fun", "lifecycleScope"))
