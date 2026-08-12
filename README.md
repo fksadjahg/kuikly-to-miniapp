@@ -49,6 +49,13 @@ Gate B 只把 `interaction-contracts.draft.json` 中明确标记为 `reviewed` �
 人工调用方复核可以稳定恢复，未复核事件仍保持阻断。
 预交付证据同步在找到目标符号时把 `planned`/`inherited` 收口为 `implemented`，并写入 `static-source-evidence`，避免 Gate C 把已实现条目误判成完全没有验证记录；该标记不冒充运行时验证。
 组件覆盖检查把 Kuikly `Scroller` 视为 Taro `ScrollView` 的框架内联别名，编译证据仍要求非空 WXML。
+Taro 2 render-scope 预检同时拒绝 JSX helper 混用 `return null` 与 JSX，避免条件 Icon 被提升为
+共享 WXML template 后仍产生空宿主；Icon 视觉验收还需核对 app 级默认级联之后的最终 computed
+字号/行高，以及自定义组件宿主与页面真实 flex item 的几何合同。
+源端只有 `lines(n)`、没有 tail 时使用普通文本盒按行高裁切，不用 `-webkit-line-clamp` 额外引入
+旧 WebKit box 布局和省略语义。
+Kuikly attr 内多个 setter/组合方法命中同一布局属性时按调用顺序取最后写入值；不得把已被
+`allCenter()` 等后续组合方法覆盖的中间 `justifyContent` 分支继续生成到目标 WXSS。
 
 ## Reference 路由
 

@@ -46,6 +46,8 @@ MAP_TUPLE_DESTRUCTURE = re.compile(r"\.map\s*\(\s*\(\s*\[")
 # switches between an early JSX return and a later mapped JSX branch.
 EARLY_JSX_RETURN = re.compile(r"\bif\s*\([^)]*\)\s*return\s*(?:\(\s*)?<")
 MAP_CALL = re.compile(r"\.map\s*\(")
+NULL_RETURN = re.compile(r"\breturn\s+null\s*;?")
+JSX_RETURN = re.compile(r"\breturn\s*(?:\(\s*)?<")
 # pitfalls §23: onClick arrow closes over list row *variable* (not string literals like 'tag').
 # Scope stops at first `}` so we do not span into later JSX `{item.key}` attributes.
 CLICK_CLOSES_ROW_PARAM = re.compile(
@@ -136,6 +138,18 @@ def validate_file(path):
     text = path.read_text(encoding="utf-8")
     errors = []
     for method_name, opening, _closing, body in iter_render_methods(text):
+        nullable = NULL_RETURN.search(body)
+        if nullable and JSX_RETURN.search(body):
+            add_error(
+                errors,
+                text,
+                opening,
+                nullable,
+                method_name,
+                "mixes `return null` with a JSX return; Taro 2 can promote the helper "
+                "to a reusable WXML template whose null invocation still emits an empty/zero-width "
+                "node — move the condition and JSX into the main render tree",
+            )
         # Taro 2 internally promotes JSX-returning buildFoo() methods to helpers named
         # renderBuildFoo(). Even a local `const {...} = this.props` can still trigger
         # the compiler warning, so build* helpers must receive render-owned values as

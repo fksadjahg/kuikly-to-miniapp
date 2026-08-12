@@ -134,6 +134,11 @@ Do not declare JSX `ref` callbacks inside nested `renderFoo` helpers, especially
 
 Every class helper whose name starts with `render` must return JSX on every branch. Use `<View />` for an intentionally empty branch instead of `null`. Conversely, do not rename a JSX helper to `buildFoo` or another ordinary method name merely to bypass this check: Taro 2 can then serialize the returned JSX as an ordinary expression and emit text placeholders instead of `<template is="renderFoo">`, producing a successful build with blank runtime sections.
 
+`buildIcon/renderIcon` 这类会被同一组件多次调用的 JSX helper 也不得混用 `return null` 与 JSX。
+Taro 2 会把它提升为共享 template；空调用的 `data` 可能为 `null`，但模板中的 `wx:else`
+仍生成空图标/零宽宿主，导致相邻文字重叠或左右 padding 失真。条件图标应在主 `render()` 中
+以稳定的左右 JSX 节点分别表达，编译后不得再出现对应 `renderBuildIcon` template。
+
 For nested loops, each inner `.map` source must be a variable or member expression. Assign compound expressions such as `(card.values || [])` to a local `values` variable first, and define constant option arrays outside the component. When a `render*` helper dispatches JSX by source type, prefer sequential `if` returns. Taro 2 applies extra structural rules to JSX inside `switch` cases that ordinary Babel and ESLint do not enforce.
 
 When a conditional `render*` helper returns a mapped collection, wrap the collection in a stable JSX container. Do not return `list.map(...)` directly after an empty-branch return. Taro 2 may attach `wx:else` to the first repeated node, producing one tag with both `wx:for` and `wx:else`; WeChat then rejects the WXML because the conditional sibling relationship is lost.
@@ -758,6 +763,24 @@ handleHeaderEntranceTap = (e) => {
 - 可自动校验：源码分析必须收集表达式宽高、`size/flex/flexDirection/flexWrap/allCenter/alignItemsXxx/justifyContentXxx/textAlignXxx`；编译组件图对每个 preserve 边界核对 `host_layout_contract` 与 `:host`/virtualHost/父组件标签规则证据，缺一即失败。
 - 人工验证：DevTools 选中自定义组件标签与内部根节点，分别查看 computed width/height/flex；同视口叠图比较中心轴、上下留白和文字基线。
 - 关联专章/脚本：`references/mapping/mapping-rules.md` §7.2.1、`references/miniapp/miniapp-framework.md` §9.1、`scripts/analyze_source_semantics.py`、`scripts/targeted_taro_build.py`。
+
+源端居中列中的 `child.width(parentWidth - 8f)` 不得无条件机械翻译为微信 `Text` 的
+`width: calc(100% - 8PX)`。Kuikly 这里通常表达的是父盒两侧各 4f 的可用文本区；目标若已有
+动态百分比 cell、自定义组件宿主或多行 Text，`calc` 会让叶子 flex item 重新参与测量，出现
+中心轴偏移、断行差异或无效宽度。优先把常量差值拆成父盒对称 padding，并让 Text stretch +
+`text-align:center`；只有编译 WXSS 和 DevTools computed geometry 都证明等价时才保留 `calc`。
+
+另一个同类断点是忽略 Kuikly attr setter 的覆盖顺序：若源码先执行
+`justifyContent(calculated)`、后执行 `allCenter()`，最终布局值是 center。只读取前一个动态
+表达式并生成 `--start` modifier，会让图标+文字等少数分支偏左，而纯文字/纯图标正常。分析与
+mapping 必须展开组合方法并按调用顺序保留最后一次属性写入，最终 WXSS 不得残留被覆盖的分支。
+
+同一问题还会与 app 级 iconfont 样式叠加：若全局 `.wego-iconfont-s` 用小写 `rpx` 且带
+`!important`，组件 JSX 的动态 `fontSize: "22PX"` 即使通过单位扫描也不会成为最终计算值。
+动态 Icon 应把字号/行高放在本地宿主或根盒，并由组件自己的 glyph 规则用
+`font-size/line-height: inherit !important` 承接；Demo 还要用页面内真实 flex item 固定图标盒，
+不能只检查 inline style 字符串存在。DevTools 验收必须读取组件宿主、内部根和 glyph 的 computed
+width/height/font-size/line-height，而不是只看源码与编译 WXSS token。
 
 ## 40. 共性：存在性检查误当语义与运行时可见性证明
 

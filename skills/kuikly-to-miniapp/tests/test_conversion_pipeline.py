@@ -2642,6 +2642,29 @@ class Sheet {
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("promotes it to renderBuild*", result.stdout)
 
+    def test_taro2_render_scope_rejects_nullable_jsx_icon_helper(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-nullable-icon-helper-") as temp_value:
+            source = Path(temp_value) / "index.jsx"
+            source.write_text(
+                """
+class Tag {
+  buildIcon(visible) {
+    if (!visible) return null
+    return <View className='icon' />
+  }
+  render() {
+    const leftVisible = true
+    const rightVisible = false
+    return <View>{this.buildIcon(leftVisible)}{this.buildIcon(rightVisible)}</View>
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            result = self.run_script_raw("validate_taro2_render_scope.py", source)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("mixes `return null` with a JSX return", result.stdout)
+
     def test_complete_pipeline_rejects_zero_exit_without_locked_target_artifacts(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-atomic-build-") as temp_value:
             temp = Path(temp_value)

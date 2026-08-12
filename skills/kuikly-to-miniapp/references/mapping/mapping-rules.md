@@ -282,6 +282,10 @@ Kuikly 的 `IconUnicodeManager.getIcon(key)`、直接 `"\\uXXXX"` 和经 Attr/Be
 - 每个可达图标在 mapping inventory 中独立记录源 key/码位、目标 class/资源和 DevTools 视觉验证，不能仅以构建成功判定完成。
 - 图标对照表属于转换分析/映射知识和 `mapping_inventory` 证据，不应把某次页面或 demo 命中的少量 `key/codepoint → class` 表硬编码进通用业务组件。静态图标应由生成器直接产出已核对的目标 class；必须保持 Kuikly 动态 glyph 契约的复用组件，只做通用 `\\uXXXX → glyph` 归一化，并使用已核对一致的目标字体。
 - `WGFont.iconFont(size, key)` / `Icon.iconSize` 的 `size` 是字体度量，不能因为底层类型同为 Float 就复用盒模型换算。动态 inline 与 SCSS 均使用源数值大写 `PX`，绕过 PostCSS `pxtransform`；mapping 必须记录源值、源码值和编译值并核对编译 WXSS，禁止重复翻倍。
+- 还必须核对最终 CSS 级联：目标 app 级 `.wego-iconfont-s` 若含带 `!important` 的默认字号，
+  仅在 JSX 写 `fontSize: "22PX"` 不算实现。组件本地 glyph 需以同等优先级承接动态字号（例如
+  根盒设置运行时字号、glyph 使用 `font-size/line-height: inherit !important`），并在 DevTools
+  检查 computed font-size/line-height 与源值一致。
 
 #### 事实源
 
@@ -556,7 +560,17 @@ Taro/微信会在父布局与组件内部根节点之间增加自定义组件宿
 对应责任必须落到 `:host`、已验证的 virtual host，或父级中真实命中组件标签的布局规则；
 只给组件内部第一个 `View` 写宽高、flex 或居中，不算跨边界布局证据。
 
+源端 `child.width(parentWidth - constant)` 还要判断它表达的是叶子绝对宽度，还是父盒对称
+内边距形成的可用内容区。对动态百分比 cell 中的居中、多行 Text，优先映射为父级左右各
+`constant / 2` 的 padding，加上子 Text stretch 与 `text-align:center`；不得仅因表达式字面相似
+就生成 `width: calc(100% - constant)`。保留 `calc` 必须有目标 computed width、中心轴和断行证据。
+
 源端存在明确常量或表达式时，目标端数值或布局责任不同必须写明单位换算依据、平台限制或产品接受证据。没有依据的 `36 -> 32`、`radius 6 -> 16`、父级 `alignItems(CENTER)` 改成子元素 margin 等变化属于 `partial`/`contract-mismatch`，不能以“需视觉回归”掩盖。截图用于发现隐式字体度量和平台渲染差异，不替代可从源码静态证明的几何一致性检查。
+
+同一 attr 块内多个 setter/组合方法写入同一布局属性时，必须按源码调用顺序求最终值，不能把
+较早的条件计算结果直接映射为目标 class。比如 `justifyContent(dynamic)` 后调用 `allCenter()`，
+最终 justify 是 `CENTER`；目标不得仍按 dynamic 分支生成 `justify-content:flex-start`。mapping
+需记录组合方法展开后的最终属性写入顺序，视觉矩阵检查最终值而不是中间变量名。
 
 ### 7.3 文本与图片
 
@@ -564,7 +578,8 @@ Taro/微信会在父布局与组件内部根节点之间增加自定义组件宿
 |---|---|---|
 | `fontSize/fontWeight/color` | 对应 CSS | 字体度量需要视觉回归 |
 | `lines(1)+tail` | nowrap + overflow + ellipsis | 单行省略三件套 |
-| 多行省略 | `-webkit-line-clamp` | 微信端实测 |
+| `lines(n)`（无 tail） | block + `max-height: lineHeight * n` + overflow hidden | 只限制行数，不额外制造省略语义 |
+| `lines(n)+tail` | `-webkit-line-clamp` | 仅源端明确 tail 时使用，并在微信端实测居中/断行 |
 | `textAlign` | `text-align` | Text 宽度必须可计算 |
 | `resizeCover` | `mode='aspectFill'` | direct |
 | `resizeContain` | `mode='aspectFit'` | direct |

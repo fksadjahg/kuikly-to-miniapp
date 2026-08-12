@@ -65,6 +65,9 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
   组件标签，宽高/flex/定位责任只存在于子组件内部根节点时失败；必须提供组件本地 `:host`、
   已验证的 virtual host，或真实命中父 WXML 组件标签的等价证据。叶子组件与填充组件分别抽查
   宿主及内部根节点的 computed geometry，不能用“内部 class 已定义”代替宿主布局验证。
+- iconfont 的字号、行高和占位宽度必须核对最终 CSS 级联与 DevTools computed style。app 级
+  `.wego-iconfont-s` 的 `!important` 若覆盖组件 inline `PX`，即使源码与编译 WXSS 都含正确数值
+  仍判失败；条件 icon 的编译 WXML 不得保留 nullable `renderBuildIcon` template 或空占位节点。
 - `validate_source_target_contracts.py` 覆盖 DTO 字段、PageList/Swiper 等硬合同。
 
 `validate_pre_delivery.py` 若带多个 target/component/route，必须显式传入全部入口；不能因只扫
