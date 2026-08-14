@@ -1358,6 +1358,25 @@ export default class SamplePage {
             )
             self.assertEqual(module.wxss_syntax_safety(base), [])
 
+    def test_target_build_runs_wxml_directive_validator_for_reachable_graph(self):
+        module = self.load_script_module("targeted_taro_build.py")
+        with tempfile.TemporaryDirectory(prefix="target-build-wxml-safety-") as temp_value:
+            base = Path(temp_value) / "components/workbench-main/index"
+            base.parent.mkdir(parents=True)
+            Path(f"{base}.wxml").write_text(
+                '<block wx:if="{{typeof pageStore.hasModule !== \'function\'}}"></block>\n',
+                encoding="utf-8",
+            )
+            failures = module.compiled_wxml_safety([{"component": str(base)}])
+            self.assertTrue(any("JavaScript-only keyword `typeof`" in item for item in failures))
+
+            Path(f"{base}.wxml").write_text(
+                '<block wx:if="{{showLoginError}}"></block>\n', encoding="utf-8"
+            )
+            self.assertEqual(
+                module.compiled_wxml_safety([{"component": str(base)}]), []
+            )
+
     def test_ui_matrix_requires_product_evidence_for_accepted_difference(self):
         with tempfile.TemporaryDirectory(prefix="accepted-difference-") as temp_value:
             temp = Path(temp_value)
@@ -1582,8 +1601,8 @@ export default function SamplePage() {
             gate = json.loads((temp / "gate-c.json").read_text(encoding="utf-8"))
             self.assertTrue(gate["passed"])
             self.assertEqual(gate["validation_scope"], "static-only")
-            self.assertFalse(gate["runtime_pending"])
-            self.assertFalse(gate["runtime_required"])
+            self.assertTrue(gate["runtime_pending"])
+            self.assertTrue(gate["runtime_required"])
             self.assertNotIn("validator_evidence", gate)
             self.assertIn("validator_evidence_dir", gate)
             manifest = json.loads(
@@ -1591,7 +1610,7 @@ export default function SamplePage() {
             )
             self.assertEqual(
                 manifest["checks"]["interaction_runtime"]["status"],
-                "not-applicable",
+                "pending-runtime",
             )
             second = self.run_script_raw(*gate_args)
             self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
@@ -1628,6 +1647,37 @@ export default function SamplePage() {
             bad_result = self.run_script_raw("validate_taro2_render_scope.py", bad)
             self.assertNotEqual(bad_result.returncode, 0)
             self.assertIn("without a destructuring default", bad_result.stdout)
+            good_result = self.run_script_raw("validate_taro2_render_scope.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stdout)
+
+    def test_render_scope_rejects_whole_state_alias_that_compiles_circular_data(self):
+        with tempfile.TemporaryDirectory(prefix="taro-circular-state-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            good = temp / "good.jsx"
+            bad.write_text(
+                """export default class Page {
+  render() {
+    const state = this.state
+    return <View>{state.loading ? 'loading' : state.title}</View>
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            good.write_text(
+                """export default class Page {
+  render() {
+    const { loading, title } = this.state
+    return <View>{loading ? 'loading' : title}</View>
+  }
+}
+""",
+                encoding="utf-8",
+            )
+            bad_result = self.run_script_raw("validate_taro2_render_scope.py", bad)
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("circular page-data object", bad_result.stdout)
             good_result = self.run_script_raw("validate_taro2_render_scope.py", good)
             self.assertEqual(good_result.returncode, 0, good_result.stdout)
 
@@ -1679,6 +1729,135 @@ export default function SamplePage() {
             result = self.run_script_raw("validate_taro2_wxml_bindings.py", wxml)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("tag inside an attribute", result.stdout + result.stderr)
+
+    def test_compiled_wxml_validator_rejects_fallback_member_directive(self):
+        with tempfile.TemporaryDirectory(prefix="taro-wxml-condition-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.wxml"
+            bad_call = temp / "bad-call.wxml"
+            bad_keyword = temp / "bad-keyword.wxml"
+            good = temp / "good.wxml"
+            bad.write_text(
+                '<block wx:if="{{(sources || []).length}}"></block>\n'
+                '<block wx:elif="{{(tips || {}).notice}}"></block>\n',
+                encoding="utf-8",
+            )
+            bad_call.write_text(
+                '<block wx:if="{{hasSources(sources)}}"></block>\n',
+                encoding="utf-8",
+            )
+            bad_keyword.write_text(
+                '<block wx:if="{{typeof pageStore.hasModule !== \'function\' '
+                '|| pageStore.loginExpired}}"></block>\n',
+                encoding="utf-8",
+            )
+            good.write_text(
+                '<block wx:if="{{hasSources}}"></block>\n'
+                '<block wx:elif="{{isMiniSide || isSide}}"></block>\n'
+                '<block wx:if="{{label === \'hasSources(\'}}"></block>\n',
+                encoding="utf-8",
+            )
+            bad_result = self.run_script_raw("validate_taro2_wxml_bindings.py", bad)
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("fallback/member evaluation", bad_result.stdout + bad_result.stderr)
+            bad_call_result = self.run_script_raw(
+                "validate_taro2_wxml_bindings.py", bad_call
+            )
+            self.assertNotEqual(bad_call_result.returncode, 0)
+            self.assertIn("WXML directives must consume", bad_call_result.stdout + bad_call_result.stderr)
+            bad_keyword_result = self.run_script_raw(
+                "validate_taro2_wxml_bindings.py", bad_keyword
+            )
+            self.assertNotEqual(bad_keyword_result.returncode, 0)
+            self.assertIn(
+                "JavaScript-only keyword `typeof`",
+                bad_keyword_result.stdout + bad_keyword_result.stderr,
+            )
+            good_result = self.run_script_raw("validate_taro2_wxml_bindings.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stdout + good_result.stderr)
+
+    def test_render_scope_rejects_fallback_member_condition(self):
+        with tempfile.TemporaryDirectory(prefix="taro-render-condition-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            good = temp / "good.jsx"
+            bad.write_text(
+                "export default class Page { render() { const { sources } = this.props; "
+                "return <View>{(sources || []).length ? <Text>有数据</Text> : null}</View> } }\n",
+                encoding="utf-8",
+            )
+            good.write_text(
+                "export default class Page { render() { const { sources: rawSources = [] } = this.props; "
+                "const sources = rawSources.slice ? rawSources.slice() : []; "
+                "const hasSources = sources.length > 0; "
+                "return <View>{hasSources ? <Text>有数据</Text> : null}</View> } }\n",
+                encoding="utf-8",
+            )
+            bad_result = self.run_script_raw("validate_taro2_render_scope.py", bad)
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("fallback literal followed by member access", bad_result.stdout)
+            good_result = self.run_script_raw("validate_taro2_render_scope.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stdout)
+
+    def test_render_scope_rejects_javascript_only_jsx_control_and_store_helper(self):
+        with tempfile.TemporaryDirectory(prefix="taro-render-typeof-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            good = temp / "good.jsx"
+            bad.write_text(
+                "export default class WorkbenchMain { "
+                "renderWorkbench(pageStore) { return <View>{pageStore.refreshing && <Text />}</View> } "
+                "render() { const { pageStore = {} } = this.props; "
+                "if (typeof pageStore.hasModule !== 'function' || pageStore.loginExpired) "
+                "return <LoginErrorPage />; return this.renderWorkbench(pageStore) } }\n",
+                encoding="utf-8",
+            )
+            good.write_text(
+                "export default class WorkbenchMain { "
+                "renderWorkbench(refreshing) { return <View>{refreshing && <Text />}</View> } "
+                "render() { const { pageStore = {} } = this.props; "
+                "const canCheckModule = typeof pageStore.hasModule === 'function'; "
+                "const loginExpired = !!pageStore.loginExpired; "
+                "const showLoginError = !canCheckModule || loginExpired; "
+                "const refreshing = !!pageStore.refreshing; "
+                "if (showLoginError) return <LoginErrorPage />; "
+                "return this.renderWorkbench(refreshing) } }\n",
+                encoding="utf-8",
+            )
+            bad_result = self.run_script_raw("validate_taro2_render_scope.py", bad)
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("JavaScript-only operator", bad_result.stdout)
+            self.assertIn("whole Store object", bad_result.stdout)
+            good_result = self.run_script_raw("validate_taro2_render_scope.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stdout)
+
+    def test_babel_scan_rejects_javascript_runtime_logic_that_controls_jsx(self):
+        module = self.load_script_module("validate_pre_delivery.py")
+        with tempfile.TemporaryDirectory(prefix="taro-template-ast-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            good = temp / "good.jsx"
+            bad.write_text(
+                "export default function render(pageStore) { "
+                "if (typeof pageStore.hasModule !== 'function' || pageStore.loginExpired) "
+                "return <LoginErrorPage />; return <View /> }\n",
+                encoding="utf-8",
+            )
+            good.write_text(
+                "export default function render(pageStore) { "
+                "const canCheckModule = typeof pageStore.hasModule === 'function'; "
+                "const loginExpired = !!pageStore.loginExpired; "
+                "const showLoginError = !canCheckModule || loginExpired; "
+                "if (showLoginError) return <LoginErrorPage />; return <View /> }\n",
+                encoding="utf-8",
+            )
+            bad_errors = []
+            module.babel_scan(MINIAPP_ROOT, [bad], bad_errors)
+            self.assertTrue(any("JavaScript-only unary operator typeof" in item for item in bad_errors))
+            self.assertTrue(any("whole Store member read" in item for item in bad_errors))
+            good_errors = []
+            module.babel_scan(MINIAPP_ROOT, [good], good_errors)
+            self.assertEqual(good_errors, [])
 
     def test_render_scope_rejects_early_jsx_return_before_map(self):
         with tempfile.TemporaryDirectory(prefix="taro-null-wfor-") as temp_value:
@@ -2736,6 +2915,15 @@ class Tag {
             }
             scenarios = {
                 "scenarios": [{
+                    "interaction_id": "__first_screen__",
+                    "name": "first screen smoke",
+                    "kind": "first-screen",
+                    "steps": [{"action": "open"}],
+                    "assertions": [
+                        {"type": "visible-root"},
+                        {"type": "no-console-error"},
+                    ],
+                }, {
                     "interaction_id": "interaction.search",
                     "name": "search enter",
                     "kind": "search",
@@ -3755,6 +3943,57 @@ class DemoPage {
                 size_analysis["coverage"]["source_context_bytes"], 2 * 1024 * 1024
             )
 
+    def test_page_context_keeps_owned_source_and_bounds_external_contracts(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-page-context-contracts-") as temp_value:
+            temp = Path(temp_value)
+            feature = temp / "features" / "stock"
+            core = temp / "core"
+            feature.mkdir(parents=True)
+            core.mkdir(parents=True)
+            page = feature / "StockPage.kt"
+            page.write_text(
+                "package feature.stock\nimport core.BigContract\n"
+                "@Page(\"stock\") class StockPage : BasePager() {\n"
+                "  fun body() { BigContract().load() }\n}\n",
+                encoding="utf-8",
+            )
+            owned_marker = "OWNED_SOURCE_MUST_REMAIN"
+            (feature / "Owned.kt").write_text(
+                f"package feature.stock\nclass Owned {{ val marker = \"{owned_marker}\" }}\n",
+                encoding="utf-8",
+            )
+            external_marker = "EXTERNAL_PRIVATE_BODY_MUST_BE_EXCERPTED"
+            (core / "BigContract.kt").write_text(
+                "package core\nclass BigContract {\n  fun load() = Unit\n"
+                + "/*" + ("x" * (2 * 1024 * 1024 + 1024)) + "*/\n"
+                + f"  private val privateMarker = \"{external_marker}\"\n}}\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            context = temp / "source-context.md"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", page,
+                "--project-root", temp,
+                "--output", output,
+                "--context-output", context,
+                "--no-auto-escalate",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            bundle = context.read_text(encoding="utf-8")
+            self.assertEqual(
+                analysis["coverage"]["source_context_bundle_mode"],
+                "owned-full-external-contract-excerpts",
+            )
+            self.assertLessEqual(context.stat().st_size, 2 * 1024 * 1024)
+            self.assertIn(owned_marker, bundle)
+            self.assertNotIn(external_marker, bundle)
+            self.assertIn(str(core / "BigContract.kt"), bundle)
+            self.assertNotIn(
+                "source-context-too-large",
+                {item["kind"] for item in analysis["coverage"]["collection_blockers"]},
+            )
+
     def test_kotlin_source_index_cache_hits_and_invalidates(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-index-cache-") as temp_value:
             temp = Path(temp_value)
@@ -3936,6 +4175,47 @@ class DemoPage {
             self.assertLess(len(repeated.stdout), 2048)
             self.assertNotIn("prompt", repeated.stdout)
 
+    def test_planning_brief_compacts_long_source_ids_below_64_kib(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-long-brief-") as temp_value:
+            temp = Path(temp_value)
+            features = [
+                {
+                    "source_id": f"visual.VeryLongComponentName{index}." + ("x" * 240),
+                    "delivery_tier": "required",
+                    "category": "visual",
+                    "evidence": [{"path": "/source/" + ("deep/" * 30) + "Page.kt"}],
+                }
+                for index in range(500)
+            ]
+            (temp / "source-analysis.refined.json").write_text(json.dumps({
+                "identity": {"kind": "page", "source_path": "/source/Page.kt"},
+                "delivery": {"features": features},
+            }), encoding="utf-8")
+            (temp / "analysis.json").write_text(json.dumps({
+                "source_kind": "page",
+                "coverage": {"entry_reachable_source_files": [{"path": "/source/Page.kt"}]},
+            }), encoding="utf-8")
+            (temp / "component-inventory.json").write_text(
+                json.dumps({"components": [], "blockers": []}), encoding="utf-8"
+            )
+            (temp / "conversion-probe.json").write_text(json.dumps({
+                "capabilities": ["state"],
+                "risk": {"level": "high", "total": 20, "vector": {"dependency": 3}},
+            }), encoding="utf-8")
+
+            result = self.run_script_raw(
+                "conversion_supervisor.py", "plan", "--work-dir", temp,
+                "--target", temp / "target",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            brief = json.loads((temp / "planning-brief.json").read_text(encoding="utf-8"))
+            self.assertLessEqual((temp / "planning-brief.json").stat().st_size, 64 * 1024)
+            self.assertGreater(brief["omitted_feature_count"], 0)
+            self.assertEqual(
+                len(json.loads((temp / "planning-feature-index.json").read_text())["features"]),
+                500,
+            )
+
     def test_taro2_source_preflight_rejects_late_build_footguns(self):
         with tempfile.TemporaryDirectory(prefix="taro2-preflight-") as temp_value:
             temp = Path(temp_value)
@@ -3963,6 +4243,43 @@ class DemoPage {
                 "const Demo = ({ value }) => <WgRadio value={value}><View /></WgRadio>\n",
                 encoding="utf-8",
             )
+            good_result = self.run_script_raw("validate_taro2_source.py", good)
+            self.assertEqual(good_result.returncode, 0, good_result.stderr)
+
+    def test_taro2_source_preflight_rejects_component_function_calls(self):
+        with tempfile.TemporaryDirectory(prefix="taro2-component-call-") as temp_value:
+            temp = Path(temp_value)
+            bad = temp / "bad.jsx"
+            good = temp / "good.jsx"
+            bad.write_text(
+                "import LoadingState from './loading-state'\n"
+                "import FriendItem from './friend-item'\n"
+                "import AliasedCard from '@/components/aliased-card'\n"
+                "const InlineCard = () => <View />\n"
+                "function FunctionCard() { return <View /> }\n"
+                "export default class Page { render() { "
+                "return <View>{LoadingState()}{FriendItem()}{AliasedCard()}"
+                "{InlineCard()}{FunctionCard()}</View> } }\n",
+                encoding="utf-8",
+            )
+            good.write_text(
+                "import LoadingState from './loading-state'\n"
+                "import FriendItem from './friend-item'\n"
+                "import AliasedCard from '@/components/aliased-card'\n"
+                "const InlineCard = () => <View />\n"
+                "function FunctionCard() { return <View /> }\n"
+                "export default class Page { render() { "
+                "return <View><LoadingState /><FriendItem /><AliasedCard />"
+                "<InlineCard /><FunctionCard /></View> } }\n",
+                encoding="utf-8",
+            )
+            bad_result = self.run_script_raw("validate_taro2_source.py", bad)
+            self.assertNotEqual(bad_result.returncode, 0)
+            self.assertIn("'LoadingState' is called as a plain function", bad_result.stderr)
+            self.assertIn("'FriendItem' is called as a plain function", bad_result.stderr)
+            self.assertIn("'AliasedCard' is called as a plain function", bad_result.stderr)
+            self.assertIn("'InlineCard' is called as a plain function", bad_result.stderr)
+            self.assertIn("'FunctionCard' is called as a plain function", bad_result.stderr)
             good_result = self.run_script_raw("validate_taro2_source.py", good)
             self.assertEqual(good_result.returncode, 0, good_result.stderr)
 
@@ -4282,7 +4599,22 @@ class DemoPage {
             }), encoding="utf-8")
             module.execute_stage("runtime", meta)
             runtime = json.loads((temp / "runtime-results.json").read_text())
-            self.assertEqual(runtime["status"], "not-applicable")
+            self.assertEqual(runtime["status"], "pending-runtime")
+            self.assertEqual(runtime["results"][0]["interaction_id"], "__first_screen__")
+            self.assertEqual(runtime["results"][0]["status"], "pending-runtime")
+
+    def test_finalize_detects_identical_report_rewrite_by_mtime(self):
+        spec = importlib.util.spec_from_file_location(
+            "finalize_conversion_report", SCRIPTS / "finalize_conversion_report.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="kuikly-finalize-rewrite-") as temp_value:
+            report = Path(temp_value) / "conversion-report.md"
+            report.write_text("same report\n", encoding="utf-8")
+            previous_mtime_ns = report.stat().st_mtime_ns
+            report.write_text("same report\n", encoding="utf-8")
+            self.assertTrue(module.report_was_written(report, previous_mtime_ns))
 
     def test_mapping_hash_ignores_finalize_audit_only(self):
         spec = importlib.util.spec_from_file_location(
@@ -4358,6 +4690,36 @@ class DemoPage {
 
         unresolved, _ = module.build_visual_content_inventories(view_tree, [], [])
         self.assertEqual(unresolved[0]["status"], "source-review-required")
+
+        dynamic_source = {
+            "path": Path("/tmp/ModeSelector.kt"),
+            "text": (
+                "fun option(imagePath: String) { ImageUri.pageAssets(imagePath) }\n"
+                "fun body() { option(imagePath = \"simple.png\"); "
+                "option(imagePath = \"standard.png\") }\n"
+            ),
+        }
+        dynamic_tree = {"roots": [{
+            "id": "ui.Image.dynamic", "component": "Image", "children": [],
+            "source_location": {"path": "/tmp/ModeSelector.kt", "line": 1},
+            "content_inputs": [{
+                "kind": "image", "attribute": "src",
+                "expression": "ImageUri.pageAssets(imagePath)", "line": 1,
+            }],
+        }]}
+        dynamic_assets, _ = module.build_visual_content_inventories(
+            dynamic_tree,
+            [dynamic_source],
+            [
+                {"reference": "simple.png", "matches": ["/tmp/simple.png"]},
+                {"reference": "standard.png", "matches": ["/tmp/standard.png"]},
+            ],
+        )
+        self.assertEqual(
+            {item["asset_name"] for item in dynamic_assets},
+            {"simple.png", "standard.png"},
+        )
+        self.assertTrue(all(item["status"] == "source-resolved" for item in dynamic_assets))
         transform = module.semantic_witnesses(
             "items.filter { it.isTop != 2 }.sortBy { it.shopNameInitial }; "
             "val initial = item.shopNameInitial; initial[0]"
@@ -4382,6 +4744,50 @@ fun body() { PAG { attr { src(ImageUri.commonAssets(LOADING_ASSET)) } } }
             [{"path": str(path)}], {path: {"text": text}}
         )
         self.assertIn("component/loading.pag", aggregate["assets"])
+
+        dynamic = """
+fun option(imagePath: String) { Image { attr { src(ImageUri.pageAssets(imagePath)) } } }
+fun body() {
+  option(imagePath = "stock_mode_simple.png")
+  option(imagePath = "stock_mode_standard.png")
+}
+"""
+        dynamic_aggregate, _ = module.aggregate_analysis(
+            [{"path": str(path)}], {path: {"text": dynamic}}
+        )
+        self.assertEqual(
+            set(dynamic_aggregate["assets"]),
+            {"stock_mode_simple.png", "stock_mode_standard.png"},
+        )
+
+    def test_semantic_defaults_and_generic_constructor_types_are_confirmed(self):
+        spec = importlib.util.spec_from_file_location(
+            "source_semantics_defaults", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = {
+            "path": Path("/tmp/Defaults.kt"),
+            "text": (
+                "class Defaults {\n"
+                "  val flag = pagerData.params.optBoolean(\"flag\")\n"
+                "  val item = pagerData.params.optString(\"item\")\n"
+                "  val photos = pagerData.params.optJSONArray(\"photos\")\n"
+                "  var ref = Ref<ScrollerView<*,*>>()\n"
+                "  fun use() { println(ref) }\n"
+                "}\n"
+            ),
+        }
+        analysis = {"source_path": str(source["path"]), "class_name": "Defaults", "call_sites": []}
+        params = module.extract_params([source], analysis)
+        self.assertEqual(
+            {item["name"]: item["default"] for item in params},
+            {"flag": "false", "item": '\"\"', "photos": "null"},
+        )
+        functions = module.collect_functions([source])
+        state = module.extract_state([source], analysis, functions)
+        ref = next(item for item in state if item["name"] == "ref")
+        self.assertEqual(ref["type"], "Ref<ScrollerView<*,*>>")
 
     def test_resolved_boundary_keeps_atomic_asset_obligation(self):
         spec = importlib.util.spec_from_file_location(

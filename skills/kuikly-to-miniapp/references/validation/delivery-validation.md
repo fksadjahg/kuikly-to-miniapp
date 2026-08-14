@@ -17,6 +17,8 @@
 5. `targeted_taro_build.py` 在临时最小应用图中构建目标及其真实依赖闭包；只有用户明确要求
    发布/全应用回归时才额外运行完整 `build:weapp`。
 6. 校验编译 JS/JSON/WXML、递归 `usingComponents`、WXML bindings 和 source-target 硬合同；
+   编译 JS 还必须拒绝目标源码公开 prop 合同中不存在的 `this.__props.*` 读取，以及被 Taro 2
+   生成为空函数体的 `anonymousFuncN`；这两类语义漂移即使 build/WXML 都成功也会造成白屏或交互失效。
    递归校验必须从编译入口 JSON 出发，要求每个本地组件 JS/JSON/WXML 非空，且注册别名真实出现
    在父 WXML；父 JS 静态传入的 `className` 若只在父 WXSS 定义、子 WXML 动态消费且子 WXSS
    未定义，也按样式隔离失败。禁止仅校验顶层页面后声称组件图通过。
@@ -27,8 +29,9 @@
    生成最终报告。
 
 Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、hash 变化或需要诊断时才打开
-`validation-evidence/` 的详细 stdout/stderr。没有 resolved interaction contract 时 runtime runner
-写 `not-applicable`，不制造 `pending-runtime`；三步 parity 仍全部执行。
+`validation-evidence/` 的详细 stdout/stderr。没有 resolved business interaction contract 时，
+interaction parity 可以 `not-applicable`，但 runtime runner 仍必须执行 `__first_screen__`；没有
+driver 时写 `pending-runtime`。三步 parity 仍全部执行。
 
 任何失败先进入“检查 → 安全 fixer → 重检 → Codex 修复 → 重检”。禁止关闭规则、添加
 全局 disable、忽略目标或伪造状态。相同残留连续三轮、工具无法恢复或确需外部产品决策时，
@@ -41,8 +44,10 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 - 使用项目本地锁定 ESLint；默认安全 `--fix` 后无 `--fix` 重检，error/warning 均须为零。
   禁止 `npx eslint` 漂移版本。配置存在但本地 binary 缺失且锁定依赖无法恢复时阻断。
 - Babel parser 能解析全部目标 JS/JSX；相对路径与 `@/` import/re-export、默认/具名导出真实存在。
-- Taro 2 源码预检拒绝本地组件名与内置组件冲突、`this.props` rest 展开、文件级 ESLint disable
-  和 JSX-returning render/slot prop；视图组件也不得通过控制 API barrel 做
+- Taro 2 源码预检拒绝本地组件名与内置组件冲突、`this.props` rest 展开、文件级 ESLint disable、
+  JSX-returning render/slot prop，以及把本地导入的 PascalCase 视图当普通函数调用；后者会在
+  Babel/Taro 把函数降级为 class 后触发 `Cannot call a class as a function` 白屏，必须用 JSX
+  `<Component />` 实例化。视图组件也不得通过控制 API barrel 做
   `export { default as Component }` 具名重导出，页面应直接导入视图入口，barrel 只承载常量与
   Controller。这些问题必须在 ESLint/Babel/隔离构建前修复。
 - `validate_pre_delivery.py` 递归扫描 JS/JSX/TS/TSX/SCSS/CSS：任意 `rpx` 或非大写
@@ -55,6 +60,13 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 - Taro 2 render helper 不直接读取不安全实例字段，不产生空 props、null `wx:for`、循环闭包
   串台、Store 绑定或未调用模板；JSX `build*` helper 必须由主 render 传入纯数据，构建日志出现
   `renderBuild*` / “请先把 this.props 解构出来”即失败，不能只看退出码。
+- 模板条件使用最终字段或预计算布尔值；集合 fallback、成员读取和函数调用必须在 JavaScript 层
+  先完成。源码 regex + Babel AST 双检拒绝直接控制 JSX 的 `typeof`、call/new、Store member、
+  inline object/array、optional/nullish 和 `(sources || []).length`；render helper 不得接收整个 Store。
+  编译 WXML 再拒绝 `wx:if/wx:elif` 中残留的 JavaScript-only keyword/operator、fallback-member 或
+  函数调用；任一层命中都必须修复并重新构建。
+- `render()` 不得把 Store prop 重命名后直接把其方法传给子组件；使用原 prop 名和稳定类方法 adapter。
+  render 首屏读取 array-like 的 `[0]` 前必须规范化并检查长度，避免 MobX 空数组索引告警进入派生渲染。
 - 编译目标的 JS/JSON/WXML 非空；递归本地组件产物完整且 WXML 校验通过。
 - 源 SCSS/CSS 与编译 WXSS 必须可按 UTF-8 严格解码且不含 U+FFFD；可见中文保留为数据/文本，
   class/id 使用稳定 ASCII 业务标识。源码预检和递归编译组件图都拒绝非 ASCII class/id，避免
@@ -77,6 +89,8 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 
 `build-evidence.json` 必须绑定 cwd、argv、退出码、开始/结束/耗时、目标源码路径/hash、
 编译产物路径/hash 和目标路由检查。Gate C 对当前源码和产物重算 hash；任一变化即回到 build。
+报告或 Gate C 之后再次修改/重建时，旧 manifest、validator pass 与报告结论全部失效；必须从
+pre-delivery/build 重跑并重新通过终态断言，不能用旧证据解释新产物。
 
 每个 validator 在 `<work-dir>/validation-evidence/` 保存：
 
@@ -89,9 +103,10 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 失败证据永不复用；会原地规范化 mapping 的 parity 检查每次 Gate C 重新执行。流水线分别记录
 `analysis`、`target`、`artifacts` 输入组和 `invalidated_groups`，未变化的下游阶段允许复用。
 
-运行环境可用时，每个 required interaction 至少一个场景，case 包含 `kind`、`steps`、
-`assertions`、非空 evidence 和 `console_errors=[]`。通用场景包括 loading、content、empty、
-error-retry、search、sort、modal、pagination 和 navigation。
+运行环境可用时，每个目标至少有一个 `interaction_id=__first_screen__`、`kind=first-screen` 的
+smoke，断言必须含 `visible-root` 和 `no-console-error`；每个 required business interaction 另有
+至少一个场景。case 包含非空 evidence 和 `console_errors=[]`。通用场景包括 loading、content、
+empty、error-retry、search、sort、modal、pagination 和 navigation。
 
 driver 使用 argv-only：
 
@@ -110,7 +125,9 @@ Gate C 标记 `static-only`，不得写成 runtime passed。
    要求组件 Demo 时，Demo 必须有独立 analysis/UI matrix，不能只作为组件的 `mounting_paths`。
 2. 生成矩阵并补齐目标文件、locator、property/value、渲染通道和换算依据。
 3. `validate_ui_source_target_matrix.py --strict` 从真实 JSX/SCSS 反查；固定值按配置中的
-   design width/reference viewport 校验，动态值保留表达式证据。
+   `designWidth/referenceViewport` 校验。`target_file` 必须指向真实 JSX/TSX/JS/TS/CSS/SCSS
+   渲染实现；`ui-evidence.*` 等只保存字符串的证据索引不得作为节点或视觉约束定位目标；
+   动态值保留表达式证据。
 4. 运行环境可用时追加同账号、同数据、同视口截图；静态矩阵不能证明字体引擎、safe area、
    图片解码和设备渲染。
 

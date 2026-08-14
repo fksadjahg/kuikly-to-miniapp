@@ -4,7 +4,7 @@
 
 实现前始终读取“回写规范”、§6、§9、§10；其余按能力和诊断读取：
 
-- render/循环/条件/白屏：§1、§7–8、§17–21、§23、§29。
+- render/循环/条件/组件函数调用/白屏：§1、§7–8、§17–21、§23、§29、§41.2–41.3、§43.1。
 - 组件/slot/跨分包/样式作用域：§2–3、§16、§27、末尾“页面 SCSS”。
 - icon/图片/文案/几何/截图：§5、§11–13、§24、§26、§28、§32、§34。
 - request/MobX/loading：§14.3、§15、§31；路由：§4、§14.1、§35。
@@ -849,7 +849,143 @@ width/height/font-size/line-height，而不是只看源码与编译 WXSS token�
 - 人工验证：DevTools 同时检查自定义组件宿主、内部根节点和背景图的 computed position/z-index。
 - 关联专章/脚本：§39、`miniapp-framework.md` §9.1、`targeted_taro_build.py`。
 
-## 41. 新问题记录模板
+## 40.4 UI 矩阵把多个源节点绑到同一个根 class，产生虚假的 100% 覆盖
+
+同类假阳性还包括把全部 `target_file` 指向 `ui-evidence.js`/`ui_evidence.ts`：证据文件中的
+字符串能够骗过普通 locator 搜索，却不会参与实际渲染。严格验证必须直接反查 JSX/TSX/SCSS/CSS，
+并拒绝证据索引充当实现文件。
+
+- 现象：`ui-source-target-validation.json` 显示节点和视觉约束 100% 覆盖，实际页面仍像未布局；多个
+  Header、Text、Image、卡片节点的 `target_locator` 都是同一个 `.page-root` 或容器 class。
+- 流水线断点：UI tree 收集正确 → source-target 矩阵证据归属错误 → 静态 Gate 假通过。
+- 共性根因：旧校验只验证 locator 字符串“存在于目标文件”，没有验证该 locator 是否真正代表对应
+  源节点，也没有限制 many-to-one。于是一个泛化根 class 可以冒充整棵 UI 树的执行证据。
+- 正确过程：每个源 UI 节点绑定实际目标节点的唯一 locator；同一循环模板确需复用 locator 时，所有
+  相关行必须声明相同、人工复核过的 `shared_render_group`。父页面 class 不能证明子自定义组件内部样式。
+- 可自动校验：`validate_ui_source_target_matrix.py` 拒绝未声明 `shared_render_group` 的 many-to-one node
+  locator；`targeted_taro_build.py` 拒绝内部有 class、却没有任何本地匹配 WXSS 的自定义组件。
+- 人工验证：从矩阵随机抽源 Header/Text/Image/列表项，反向定位到编译 WXML 的实际节点，并检查组件
+  宿主与内部根 computed geometry。
+- 关联专章/脚本：`miniapp-framework.md` §9.1、`validate_ui_source_target_matrix.py`、
+  `targeted_taro_build.py`。
+
+## 41. Taro 2 props 重命名与 helper 回调被编译成白屏/空函数
+
+- 现象：Taro build 和递归 WXML 均通过，DevTools 首屏却报
+  `Cannot read property 'xxx' of undefined`；编译 `_createData` 出现源码不存在的
+  `this.__props.store`，或业务回调变成空的 `anonymousFuncN`。MobX 空数组同时可能出现
+  `Attempt to read an array index (0) that is out of bounds`。
+- 流水线断点：实现兜底 → 编译 JS 语义校验 → 首屏 no-white-screen runtime。
+- 共性根因：在 `render()` 中写 `const { pageStore: store } = this.props`，再把
+  `store.fetchX` 传给子组件，Taro 2 可能把别名错误还原为不存在的 prop；render helper 参数中的
+  回调也可能被替换为空函数。只检查源码合法、构建退出码、非空 WXML 和组件图无法发现这种语义漂移。
+- 正确过程：prop 保持原名；跨组件业务回调统一用稳定的 `this.handle*` 类方法转发并对注册阶段空
+  props 做保护；ObservableArray 转 plain array 后先判断 `length` 再读 `[0]`。
+- 可自动校验：`validate_taro2_render_scope.py` 拒绝“重命名 prop → 子组件 callback”以及未 guard 的
+  `[0]` 读取；`targeted_taro_build.py` 扫描最终编译 JS，拒绝源码合同中不存在的
+  `this.__props.*` 和空 `anonymousFuncN`。两者都必须作为 Gate C 当前 hash 证据。
+- 人工验证：清缓存打开真实 route，覆盖首次注册、空缓存、空接口、缓存恢复和异步 MobX 更新；要求
+  根节点可见且 console 无 uncaught exception。
+- 关联：§21、§27、§31、`delivery-validation.md` §3、`miniapp-framework.md` §17。
+
+### 41.1 解构对象默认值不处理显式 `null`
+
+- 现象：组件写了 `const { tip = {} } = this.props`，仍在 `_createData` 报
+  `Cannot read property 'title' of null`。
+- 共性根因：JavaScript 解构默认值只在属性为 `undefined` 时生效；接口状态或父组件显式传入
+  `null` 时，变量仍为 `null`。若 `defaultProps` 本身声明 `tip: null`，这个写法尤其容易被误认为安全。
+- 正确过程：先保留原始值，再用 `const safeTip = rawTip || {}` 归一化；是否存在该业务对象用
+  `!!rawTip` 独立判断，避免空对象改变显隐语义。对象 helper 的默认参数同样不能单独承担 null 防护。
+- 可自动校验：`validate_taro2_render_scope.py` 拒绝“`defaultProps.foo=null` +
+  `const { foo = {} }` + `foo.*`”组合；empty/cache/request fixture 必须显式包含 null。
+- 关联：§27、§31、§41。
+
+### 41.2 Taro 2 自定义组件被当成普通函数调用
+
+- 现象：源码写 `LoadingState()`、`FriendItem()`，Babel/Taro 编译后运行时报
+  `Cannot call a class as a function`，对应区域或整页白屏。
+- 流水线断点：实现兜底 → pre-delivery 源码预检；不得等到 DevTools 运行期才发现。
+- 共性根因：Taro 2 会把自定义视图降级为微信组件/class。组件是 JSX 标签合同，不是可以直接
+  调用的普通函数；把函数组件的 React 使用习惯直接套到 Taro 2 会破坏编译后的调用约束。
+- 错误写法：`return <View>{LoadingState()}{FriendItem()}</View>`。
+- 正确写法：`return <View><LoadingState /><FriendItem /></View>`；真正的非组件 helper 改用
+  camelCase，并只返回数据而非组件边界。
+- 可自动校验：`validate_taro2_source.py` 拒绝本地相对路径、`@/` 路径导入或同文件声明的
+  PascalCase JSX 视图被直接调用；`validate_pre_delivery.py` 必须在 ESLint/Babel/build 前执行该检查。
+- 修复闭环：命中后改为 JSX，重跑源码预检、隔离构建、编译组件图和首屏 smoke；禁止关闭规则放行。
+- 关联：`delivery-validation.md` §2、`validate_taro2_source.py`、§21。
+
+### 41.3 计算表达式泄漏到 WXML 指令
+
+- 现象：JSX 条件写 `(sources || []).length`，编译结果出现
+  `wx:if="{{(sources || []).length}}"`；微信模板不能按普通 JavaScript 执行该归一化和成员计算，
+  页面可能构建后白屏或对应区域不渲染。另一真实形态是 JSX 写
+  `if (typeof pageStore.hasModule !== 'function' || pageStore.loginExpired) return <LoginErrorPage />`，
+  Taro 原样生成 `wx:if="{{typeof pageStore.hasModule ...}}"`，微信报 `unexpected token pageStore`。
+- 流水线断点：实现兜底 → render-scope 源码预检 → 编译 WXML bindings；必须同时检查源码与产物。
+- 共性根因：Taro 2 模板转换不会可靠地替业务代码完成 `typeof` 等 JavaScript 运行时运算、集合
+  fallback、函数调用、可选链、空值合并或 Store 对象求值。简单字段/布尔绑定不是问题，但派生值
+  必须在 JavaScript 层先归一化并计算完成；render helper 不能接收整个 Store 后在 JSX 内读成员。
+- 错误写法：`{(sources || []).length ? <List /> : null}`；编译 WXML 中写
+  `wx:if="{{hasSources(sources)}}"` 同样禁止。
+- 正确写法：在 `render()` 中先得到 plain collection 和最终布尔值，例如
+  `const sourceList = normalizeSources(sources)`、`const hasSources = sourceList.length > 0`；另把
+  `typeof pageStore.hasModule === 'function'`、`!!pageStore.loginExpired` 分别预计算，再合成
+  `showLoginError`。JSX 只用 `hasSources`/`showLoginError` 等最终标识，helper 只接收 plain 值。
+- 可自动校验：`validate_taro2_render_scope.py` 拒绝 `(x || []).length` / `(x || {}).field`；
+  Babel AST 源码检查拒绝直接控制 JSX 的 `typeof`、call/new、Store member、inline object/array、
+  optional/nullish；`validate_taro2_render_scope.py` 另拒绝整个 Store helper 参数；
+  `validate_taro2_wxml_bindings.py` 拒绝 `wx:if/wx:elif` 中的 JavaScript-only keyword/operator、
+  fallback-member 与函数调用。三项均为 Gate C 当前源码/产物 hash 证据。
+- 修复闭环：命中后回到 JS 预计算，重新构建并重验最终 WXML；不得因 Taro build 退出码为 0 放行。
+  若目标或产物 hash 晚于 Gate C 证据，旧 pass/报告自动作废；状态不是 `complete` 时不得交付。
+- 关联：§18、§21、`delivery-validation.md` §2–3。
+
+## 42. 文件存在被误当成实现完成，流水线假完成后首屏白屏
+
+- 现象：`index.jsx/index.scss` 已存在、pipeline 甚至显示 complete，但页面只有空壳、关键区域/事件未写入，或打开即白屏。
+- 流水线断点：Gate B implementation queue → 目标实现 → Gate C → strict finalize。
+- 报错/日志关键词：`manual: true`、`waiting-codex`、`implementation receipt`、`pending-runtime`。
+- 共性根因：旧流程只检查实现阶段输出文件存在；复杂 queue 由 Codex 手写时没有逐 source ID 的落地回执，finalize 的严格退出码又可能被当成可等待状态吞掉。业务 interaction 为空时还会跳过首屏 runtime。
+- 错误过程 / 正确过程：错误是预建两个空文件后恢复流水线；正确是逐 queue item 写实现，并在 `implementation-receipt.json` 记录目标文件和真实 locator，Gate C 再重验；每个目标都跑 `__first_screen__` smoke。
+- 可自动校验：完整配置拒绝 `manual: true`；`validate_implementation_receipt.py` 校验 queue hash、source ID、状态和 locator；runtime runner 强制首屏的 `visible-root`、`no-console-error` 断言；strict finalize 非零不得转成 complete。
+- 人工验证：清缓存打开真实 route，确认非空根节点/首屏主区域可见，控制台无 uncaught error；再覆盖业务交互场景。
+- 关联专章/脚本：`pipeline-config.md`、`delivery-validation.md`、`validate_implementation_receipt.py`、`runtime_scenario_runner.py`、`assert_terminal_delivery.py`。
+
+## 43. 新问题记录模板
+
+## 42.1 数值指标用 truthy fallback，把合法的 0 变成缺失占位
+
+- 现象：Kuikly 页面显示 `0`，转换后小程序显示 `--`；请求和 Store 中明明已有数据，视觉与业务验收仍不一致。
+- 流水线断点：DTO 语义收集 → 数据归一化 → 源码预检 → 数据态运行验收。
+- 报错/日志关键词：通常没有运行报错；目标常见 `currentPeriod || '--'`、`mainData || '--'`、`count || '--'`。
+- 共性根因：JavaScript 把数字 `0` 当作 falsy；Kuikly DTO 的同一字段常为 String，`"0"` 不会进入空值分支。转换时用 truthy fallback 改变了数据类型与缺失值语义。
+- 错误过程 / 正确过程：禁止对数值指标用 `value || '--'`。在请求/缓存边界统一把非空指标归一为字符串；展示层只把 `null`、`undefined`、空字符串判为缺失，必须保留数字 `0` 与字符串 `"0"`。接口成功返回空列表时，还要按源 Store 时序决定保留稳定数据还是清空，不能自动换成伪造占位数据。
+- 可自动校验：`validate_taro2_source.py` 拒绝已知数值指标或 `*Count/*Amount/*Total/*Price/*Quantity/*Number/*Num` 字段直接 truthy 回退到 `--`；目标单测必须同时覆盖 numeric zero、string zero、null、undefined、empty string。
+- 人工验证：用真实接口或脱敏 fixture 对照 Kuikly，逐项核对当前值、昨日值、百分比和成功空响应；`0` 必须保持为 `0`，真正缺失才显示 `--`。
+- 关联专章/脚本：`references/mapping/mapping-rules.md`、`references/validation/delivery-validation.md`、`scripts/validate_taro2_source.py`。
+
+## 43.1 Taro 2 整体 state 别名被回写为循环 page data
+
+- 现象：Taro 构建通过，只有进入某个页面时立即白屏；微信控制台报
+  `RangeError: Maximum call stack size exceeded`，栈中只有 `WASubContext.js` 重复的短函数。
+- 流水线断点：Taro 2 源码实现 → render-scope 预检 → 编译 JS 语义检查 → 首屏 smoke。
+- 报错/日志关键词：`Maximum call stack size exceeded`、`WASubContext.js`、
+  `Object.assign(this.__state`、`state: state`、`data.state = data`。
+- 共性根因：在 `render()` 或 `render*()` 中写 `const state = this.state`并在 JSX 使用
+  `state.*`时，Taro 2 可把整个页面 `this.__state` 再作为字段回写给它自身，编译结果类似
+  `Object.assign(this.__state, { state: state })`，且 `state === this.__state`。微信将循环对象同步到视图层时
+  持续递归，最终栈溢出；与请求成功与否无关。
+- 错误过程 / 正确过程：禁止给整个 `this.state` 起局部别名后在 JSX 中逐层取值；
+  改为 `const { loading, items, selected } = this.state`逐字段解构，派生对象/布尔值先在 JS 中
+  计算，JSX 只绑定独立字段。
+- 可自动校验：`validate_taro2_render_scope.py` 拒绝 `render*` 内
+  `const|let|var <name> = this.state`；隔离构建后检查页面 `_createData`，不得将根 `__state`
+  以别名字段回写到自身。
+- 人工验证：清理 DevTools 缓存后打开真实 route，确认首屏根节点可见、加载态能 settle，
+  控制台无 `RangeError`；再覆盖首次请求返回后的二次渲染。
+- 关联专章/脚本：§1、§21、§41、`validate_taro2_render_scope.py`、
+  `targeted_taro_build.py`、`runtime_scenario_runner.py`。
 
 后续新增问题按这个格式追加。**必须先抽象共性根因**（漏源码条件 / 自创无源 UI / VM 有数据但 View 不渲染却凭空捏造 / 合同空臆造 / 分级漏 required / 交互契约降档为静态平铺 / 共用泛化样式覆盖源端逐组件几何 / 项目 adapter 调用契约缺失（如 navigateToPage 误传完整路径） / Taro2 编译作用域 / UI 树扁平 / DTO 字段臆造 等），禁止把单页产品句写成 Skill 全局规则。页面特例只进该页 mapping/report。
 

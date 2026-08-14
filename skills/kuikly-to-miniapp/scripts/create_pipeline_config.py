@@ -141,6 +141,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
     inventory = work / "component-inventory.json"
     ui_outline = work / "ui-outline.json"
     plan = work / "conversion-plan.json"
+    implementation_receipt = work / "implementation-receipt.json"
     compiled = Path(meta["compiled_target"])
     validation_evidence = work / "validation-evidence"
 
@@ -271,19 +272,40 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             }, ensure_ascii=False))
             raise SystemExit(2)
     elif stage == "implementation":
+        plan_document = read_json(plan)
+        if plan_document.get("automation_status") != "ready":
+            if not implementation_receipt.exists():
+                run(
+                    sys.executable,
+                    str(SCRIPT_DIR / "validate_implementation_receipt.py"),
+                    "--plan", str(plan), "--target", str(target),
+                    "--receipt", str(implementation_receipt), "--draft",
+                )
+            validation = subprocess.run([
+                sys.executable,
+                str(SCRIPT_DIR / "validate_implementation_receipt.py"),
+                "--plan", str(plan), "--target", str(target),
+                "--receipt", str(implementation_receipt),
+            ], capture_output=True, text=True, check=False)
+            if validation.returncode == 0:
+                print(validation.stdout, end="" if validation.stdout.endswith("\n") else "\n")
+                return
+            print(json.dumps({
+                "status": "waiting-codex",
+                "reason": (
+                    "approved plan contains contracts outside deterministic generator coverage; "
+                    "complete implementation-receipt.json with per-source target locators"
+                ),
+                "implementation_receipt": str(implementation_receipt),
+                "receipt_validation": validation.stdout.strip() or validation.stderr.strip(),
+                "implementation_queue": plan_document.get("implementation_queue") or [],
+            }, ensure_ascii=False))
+            raise SystemExit(2)
         if meta.get("mode") == "sync":
             if not (target / "index.jsx").exists() and not (target / "index.js").exists():
                 raise SystemExit("sync target disappeared before implementation stage")
             print(f"sync mode preserves existing target for evidence-based validation: {target}")
         else:
-            plan_document = read_json(plan)
-            if plan_document.get("automation_status") != "ready":
-                print(json.dumps({
-                    "status": "waiting-codex",
-                    "reason": "approved plan contains contracts outside deterministic generator coverage",
-                    "implementation_queue": plan_document.get("implementation_queue") or [],
-                }, ensure_ascii=False))
-                raise SystemExit(2)
             generator_args = [
                 sys.executable, str(SCRIPT_DIR / "generate_taro_from_ir.py"),
                 "--plan", str(plan), "--source-analysis", str(analysis),
@@ -291,6 +313,22 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             if meta.get("target_kind") == "page":
                 generator_args.append("--register-route")
             run(*generator_args)
+        run(
+            sys.executable,
+            str(SCRIPT_DIR / "validate_implementation_receipt.py"),
+            "--plan", str(plan), "--target", str(target),
+            "--receipt", str(implementation_receipt), "--draft",
+            *(
+                ["--ui-matrix", str(target / "ui-source-target-matrix.json")]
+                if meta.get("mode") != "sync" else []
+            ),
+        )
+        run(
+            sys.executable,
+            str(SCRIPT_DIR / "validate_implementation_receipt.py"),
+            "--plan", str(plan), "--target", str(target),
+            "--receipt", str(implementation_receipt),
+        )
     elif stage == "pre-delivery":
         run(
             sys.executable, str(SCRIPT_DIR / "sync_mapping_evidence.py"),
@@ -354,28 +392,26 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         if contract_result.returncode:
             raise SystemExit(contract_result.returncode)
     elif stage == "runtime":
-        interaction_document = read_json(interactions)
-        required_contracts = [
-            item for item in interaction_document.get("interactions") or []
-            if isinstance(item, dict)
-            and item.get("delivery_tier", item.get("tier", "required"))
-            in {None, "required", "supporting"}
+        runtime_args = [
+            sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
+            "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
         ]
-        if required_contracts:
-            run(
-                sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
-                "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
-                "--runtime-unavailable",
-            )
+        if meta.get("runtime_driver_config"):
+            runtime_args.extend([
+                "--driver-config", meta["runtime_driver_config"],
+                "--scenarios", meta["runtime_scenarios"],
+            ])
         else:
-            write_json(work / "runtime-results.json", {
-                "schema_version": 1,
-                "status": "not-applicable",
-                "reason": "resolved interaction contract set is empty",
-                "required_contracts": 0,
-            })
+            runtime_args.append("--runtime-unavailable")
+        run(*runtime_args)
     elif stage == "gate-c":
         run(
+            sys.executable,
+            str(SCRIPT_DIR / "validate_implementation_receipt.py"),
+            "--plan", str(plan), "--target", str(target),
+            "--receipt", str(implementation_receipt),
+        )
+        gate_c_args = [
             sys.executable, str(SCRIPT_DIR / "enforce_delivery_gates.py"),
             "--source-analysis", str(analysis), "--mapping", str(mapping),
             "--component-inventory", str(inventory),
@@ -388,8 +424,10 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--validation-evidence-dir", str(validation_evidence),
             "--report-out", str(work / "gate-c.json"),
             "--manifest-out", str(work / "validation-manifest.json"),
-            "--runtime-unavailable",
-        )
+        ]
+        if not meta.get("runtime_driver_config"):
+            gate_c_args.append("--runtime-unavailable")
+        run(*gate_c_args)
     elif stage == "finalize":
         selected_analysis = analysis if analysis.exists() else work / "source-analysis.json"
         selected_mapping = mapping if mapping.exists() else work / "mapping-inventory.draft.json"
@@ -413,7 +451,6 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--target", str(target), "--compiled-target", str(compiled),
             "--output-md", str(target / "conversion-report.md"),
             "--strict",
-            allow_blocked=True,
         )
     else:
         raise SystemExit(f"unsupported internal stage: {stage}")
@@ -449,6 +486,8 @@ def main() -> None:
     parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY))
     parser.add_argument("--work-dir")
     parser.add_argument("--output")
+    parser.add_argument("--runtime-driver-config")
+    parser.add_argument("--runtime-scenarios")
     parser.add_argument("--run", action="store_true")
     parser.add_argument(
         "--accept-contract-boundaries",
@@ -483,6 +522,20 @@ def main() -> None:
     if not source.is_file() or source.suffix != ".kt":
         raise SystemExit(f"source must be an existing Kotlin file: {source}")
     miniapp = Path(args.miniapp_root).resolve()
+    if bool(args.runtime_driver_config) != bool(args.runtime_scenarios):
+        raise SystemExit("--runtime-driver-config and --runtime-scenarios must be provided together")
+    runtime_driver_config = (
+        str(Path(args.runtime_driver_config).resolve()) if args.runtime_driver_config else None
+    )
+    runtime_scenarios = (
+        str(Path(args.runtime_scenarios).resolve()) if args.runtime_scenarios else None
+    )
+    for label, value in (
+        ("runtime driver config", runtime_driver_config),
+        ("runtime scenarios", runtime_scenarios),
+    ):
+        if value and not Path(value).is_file():
+            raise SystemExit(f"{label} does not exist: {value}")
     source_kind = detect_source_kind(source)
     page_slug = args.slug or slug_for(source)
     package_root = args.package_root or infer_package(source, miniapp)
@@ -539,6 +592,8 @@ def main() -> None:
         "source_kind": source_kind, "target_kind": target_kind,
         "compiled_target": str(compiled), "work_dir": str(work), "mode": mode,
         "accept_contract_boundaries": bool(args.accept_contract_boundaries),
+        "runtime_driver_config": runtime_driver_config,
+        "runtime_scenarios": runtime_scenarios,
     }
     meta_path = work / "pipeline-meta.json"
     write_json(meta_path, meta)
@@ -610,7 +665,10 @@ def main() -> None:
              ]},
             {"id": "implementation", "command": stage("implementation"),
              "input_groups": {"analysis": [str(work / "conversion-plan.json")]},
-             "outputs": [str(target / "index.jsx"), str(target / "index.scss")]},
+             "outputs": [
+                 str(target / "index.jsx"), str(target / "index.scss"),
+                 str(work / "implementation-receipt.json"),
+             ]},
             {"id": "pre-delivery", "command": stage("pre-delivery"),
              "input_groups": {
                  "analysis": [str(analysis), str(mapping), str(inventory)],
@@ -634,11 +692,15 @@ def main() -> None:
              "hash_paths": [str(target)], "artifact_paths": [str(compiled)],
              "evidence_out": str(work / "build-evidence.json")},
             {"id": "runtime", "command": stage("runtime"),
-             "input_groups": {"analysis": [str(work / "interaction-contracts.resolved.json")]},
+             "input_groups": {"analysis": [
+                 str(work / "interaction-contracts.resolved.json"),
+                 *([runtime_driver_config, runtime_scenarios] if runtime_driver_config else []),
+             ]},
              "outputs": [str(work / "runtime-results.json")]},
             {"id": "gate-c", "command": stage("gate-c"),
              "input_groups": {
-                 "analysis": [str(analysis), str(mapping), str(inventory), str(interactions),
+                "analysis": [str(analysis), str(mapping), str(inventory), str(interactions),
+                              str(work / "implementation-receipt.json"),
                               str(work / "runtime-results.json")],
                  "target": [str(target)],
                  "artifacts": [str(compiled), str(work / "build-evidence.json")],

@@ -23,8 +23,11 @@
 7. `gate-c`
 8. `finalize`
 
-`implementation` 可设为 `manual: true`。目标代码不存在时，流水线以退出码 `2`
-和 `waiting-codex` 暂停；代码补齐后以同一配置恢复。不得用空命令伪造完成阶段。
+`scope=complete` 的 `implementation` 必须有真实 command，且产出
+`implementation-receipt.json`；完整配置中的 `manual: true` 会被拒绝。只有明确标成
+`scope=partial` 的诊断流程可使用 `manual` 暂停点。实现未完成时命令以退出码 `2` 和
+`waiting-codex` 暂停；补齐目标代码及逐 source ID 回执后以同一配置恢复。不得用空命令或
+`index.jsx/index.scss` 存在性伪造完成阶段。
 
 `gate-ab` 保持一个外部阶段，但内部使用四个 hash-bound checkpoint：`refine`、Gate A、
 `resolve`、Gate B。规划任务或 mapping 草稿变化时只重跑失效 checkpoint；不得因为
@@ -42,6 +45,9 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 无法唯一推断的分包或目标时才传
 `--package-root`、`--slug` 或 `--target`。
 
+若有可执行的小程序 driver，同时传 `--runtime-driver-config` 与 `--runtime-scenarios`；场景文件
+必须包含 `interaction_id=__first_screen__`，以及 `visible-root`、`no-console-error` 断言。
+
 监督器额外维护：
 
 - `task-graph.json`：复杂度指标、安全并行任务、私有输出和禁止写入边界；
@@ -49,6 +55,8 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `pipeline-state.json`：仍是阶段恢复、指纹和终态事实源。
 - `gate-ab-checkpoints.json`：Gate A/B 内部 checkpoint 本轮 executed/reused 状态。
 - `unresolved-decisions.json`：Gate B 最小未决策增量，Agent 只消费其中 source IDs。
+- `implementation-receipt.json`：绑定当前 implementation queue hash；每个 source ID 记录
+  `implemented` 及可在目标源码反查的 `target_file + locator`。
 - `validation-manifest.json`：Gate C 紧凑证据索引，详细证据仍在 `validation-evidence/`。
 
 ## 3. target_lock
@@ -91,7 +99,7 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `hash_paths`：纳入输入 hash 的文件或目录。
 - `artifact_paths`：纳入产物 hash 的文件或目录。
 - `evidence_out`：Build 证据文件。
-- `manual`：仅用于 Codex 手工实现暂停点。
+- `manual`：仅限 `scope=partial` 的 Codex 手工诊断暂停点；完整转换禁止。
 
 Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码、耗时和实际产物路径。
 `pipeline-state.json` 为每阶段记录 `input_hashes`、`invalidated_groups`、`elapsed_seconds`、
@@ -111,7 +119,13 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 上游阶段重新执行但 canonical 输出字节未变化时，不强制重跑输入仍相同的下游阶段。
 成功 checkpoint 只有在命令实现、全部输入、全部输出 hash 均一致时复用；失败结果永不复用。
 最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的
-`blocked`，可以结束任务。
+`blocked`，可以结束任务。页面 `gate-c.json` 为 `static-only` / `runtime_pending=true`，或
+`runtime-results.json.status=pending-runtime` 时，即使阶段状态误写为 `complete`，终态断言也必须失败；
+这类结果只能称静态校验通过，不能称完整转换或 no-white-screen 已验证。
+
+即使业务 interaction 集为空，runtime 也不是 `not-applicable`：每个页面/组件必须执行一次
+`__first_screen__` smoke。没有 driver 时 runtime stage 写 `pending-runtime`，Gate C 可输出
+`static-only` 诊断结果，但 strict finalize/终态断言不得把它升级成 `complete`。
 
 `waiting-codex` 是可恢复暂停，不强制运行 finalize。mapping 输入哈希忽略 finalize 生成的顶层
 `audit` 投影，但仍包含 mapping entries、target evidence 和 parity 等语义字段，避免 audit 时间戳

@@ -52,10 +52,28 @@ Gate B 只把 `interaction-contracts.draft.json` 中明确标记为 `reviewed` �
 Taro 2 render-scope 预检同时拒绝 JSX helper 混用 `return null` 与 JSX，避免条件 Icon 被提升为
 共享 WXML template 后仍产生空宿主；Icon 视觉验收还需核对 app 级默认级联之后的最终 computed
 字号/行高，以及自定义组件宿主与页面真实 flex item 的几何合同。
+Taro 2 render-scope 预检还拒绝 `const state = this.state` 这类整体 state 别名；该写法可被
+编译为根 page data 对自身的循环引用，导致微信序列化时 `Maximum call stack size exceeded`
+并首屏白屏；渲染使用的状态必须按字段解构。
+Taro 2 自定义组件统一通过 `<Component />` 使用，源码预检拒绝相对路径、`@/` 路径导入或同文件
+声明的 PascalCase JSX 视图被 `Component()` 直接调用。条件的集合归一化、成员读取和函数计算先在
+JavaScript 层形成最终字段/布尔值；regex + Babel AST 拒绝直接控制 JSX 的 `typeof`、call/new、
+Store member、inline object/array、optional/nullish，render helper 不接收整个 Store；编译 WXML 再拒绝
+JavaScript-only keyword/operator、fallback-member 和模板函数调用。目标或编译产物在 Gate C 后变化时，
+旧 manifest/报告立即失效，必须从 pre-delivery/build 重跑到终态。
 源端只有 `lines(n)`、没有 tail 时使用普通文本盒按行高裁切，不用 `-webkit-line-clamp` 额外引入
 旧 WebKit box 布局和省略语义。
 Kuikly attr 内多个 setter/组合方法命中同一布局属性时按调用顺序取最后写入值；不得把已被
 `allCenter()` 等后续组合方法覆盖的中间 `justifyContent` 分支继续生成到目标 WXSS。
+复杂页面的 `planning-brief.json` 在固定抽样后仍可能因长 source ID、证据路径或调用点定位符
+超过 64 KiB；监督器会继续按稳定顺序缩减简报样本，完整事实仍保留在 canonical feature/component
+索引中供按 source ID 查询，不通过放宽 worker 输入上限解决。
+页面的完整 `source-context.md` 超过 2 MiB 时，收集器保留入口 feature 可达源码全文，将公共
+framework/跨业务依赖及反向调用方压缩为带绝对路径、声明行、依赖理由和重新读取规则的合同摘录；
+完整候选与依赖图继续保存在 `analysis.json`，语义分析仍从 canonical 路径读取真实源码。
+Collector 会把 Kotlin wildcard import 实际命中的声明记为已导入，且不会把 `Owner.Member` 的
+成员名再次当成裸跨包类型；语义分析按 Kuikly JSON `opt*` 合同补全无显式参数时的默认值，并将
+动态传给 `ImageUri.pageAssets/commonAssets` 的命名实参展开为逐资产原子义务。
 
 ## Reference 路由
 
@@ -87,7 +105,7 @@ Kuikly attr 内多个 setter/组合方法命中同一布局属性时按调用顺
 | 主入口 | `create_pipeline_config.py`、`conversion_supervisor.py`、`run_conversion_pipeline.py`、`finalize_conversion_report.py` | 创建、监督、恢复和收口完整转换 |
 | 分析/规划 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py`、`enforce_generation_gates.py` | 生成源事实与 Gate A/B 证据 |
 | 实现/集成 | `generate_taro_from_ir.py`、`sync_mapping_evidence.py`、`register_route.py` | 生成受支持合同并回填实现证据 |
-| 构建/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建、UI 矩阵反查与最终门禁 |
+| 构建/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建及完整可达 WXML 指令校验、UI 矩阵反查与最终门禁 |
 | 可选工具 | `batch_pages.py`、`generate_miniapp_page.py`、`self_heal_loop.py` | 仅用于显式批量脚手架、旧中性 scaffold 或已注册确定性修复器 |
 | 兼容入口 | `validate_output.sh` | 手工校验页面源码和已构建递归 WXML；默认流水线不调用，不能替代 Gate C |
 

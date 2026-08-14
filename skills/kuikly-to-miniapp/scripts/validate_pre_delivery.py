@@ -32,12 +32,106 @@ const fs = require('fs');
 const path = require('path');
 const root = process.argv[1];
 const files = process.argv.slice(2);
+const SKIP_KEYS = new Set(['loc', 'start', 'end', 'extra', 'comments', 'tokens']);
 let parser;
 try {
   parser = require(path.join(root, 'node_modules/@babel/parser'));
 } catch (_) {
   parser = require(path.join(root, 'node_modules/babylon'));
 }
+
+function walk(node, visit) {
+  if (!node || typeof node !== 'object') return;
+  visit(node);
+  for (const key of Object.keys(node)) {
+    if (SKIP_KEYS.has(key)) continue;
+    const value = node[key];
+    if (Array.isArray(value)) {
+      for (const child of value) {
+        if (child && typeof child.type === 'string') walk(child, visit);
+      }
+    } else if (value && typeof value.type === 'string') {
+      walk(value, visit);
+    }
+  }
+}
+
+function containsJsx(node) {
+  let found = false;
+  walk(node, (child) => {
+    if (child.type === 'JSXElement' || child.type === 'JSXFragment') found = true;
+  });
+  return found;
+}
+
+function rootObjectName(node) {
+  let current = node;
+  while (current && (
+    current.type === 'MemberExpression' || current.type === 'OptionalMemberExpression'
+  )) current = current.object;
+  return current && current.type === 'Identifier' ? current.name : null;
+}
+
+function templateExpressionRisks(expression) {
+  const risks = new Set();
+  walk(expression, (node) => {
+    if (node.type === 'UnaryExpression' && ['typeof', 'delete', 'void'].includes(node.operator)) {
+      risks.add(`JavaScript-only unary operator ${node.operator}`);
+    } else if (
+      node.type === 'CallExpression' || node.type === 'OptionalCallExpression' ||
+      node.type === 'NewExpression'
+    ) {
+      risks.add('function/new call');
+    } else if (
+      node.type === 'OptionalMemberExpression' || node.type === 'ChainExpression' ||
+      (node.type === 'LogicalExpression' && node.operator === '??')
+    ) {
+      risks.add('optional/nullish operator');
+    } else if (node.type === 'ArrayExpression' || node.type === 'ObjectExpression') {
+      risks.add('inline array/object normalization');
+    } else if (
+      node.type === 'MemberExpression' && ['pageStore', 'store'].includes(rootObjectName(node))
+    ) {
+      risks.add('whole Store member read');
+    }
+  });
+  return Array.from(risks).sort();
+}
+
+function collectTemplateExpressionIssues(ast) {
+  const issues = [];
+  const seen = new Set();
+  function record(test, owner) {
+    for (const risk of templateExpressionRisks(test)) {
+      const line = (test.loc && test.loc.start && test.loc.start.line) || 1;
+      const key = `${line}:${owner}:${risk}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      issues.push({ line, owner, risk });
+    }
+  }
+  walk(ast.program, (node) => {
+    if (
+      node.type === 'IfStatement' &&
+      (containsJsx(node.consequent) || containsJsx(node.alternate))
+    ) {
+      record(node.test, 'JSX-controlling if');
+    } else if (
+      node.type === 'ConditionalExpression' &&
+      (containsJsx(node.consequent) || containsJsx(node.alternate))
+    ) {
+      record(node.test, 'JSX conditional');
+    } else if (node.type === 'LogicalExpression') {
+      if (containsJsx(node.right) && !containsJsx(node.left)) {
+        record(node.left, 'JSX logical condition');
+      } else if (containsJsx(node.left) && !containsJsx(node.right)) {
+        record(node.right, 'JSX logical condition');
+      }
+    }
+  });
+  return issues;
+}
+
 const output = {};
 for (const file of files) {
   try {
@@ -86,7 +180,13 @@ for (const file of files) {
         }
       }
     }
-    output[file] = { imports, namedExports, hasDefaultExport, hasExportAll };
+    output[file] = {
+      imports,
+      namedExports,
+      hasDefaultExport,
+      hasExportAll,
+      templateExpressionIssues: collectTemplateExpressionIssues(ast),
+    };
   } catch (error) {
     output[file] = { parseError: error.message };
   }
@@ -253,6 +353,26 @@ def validate_taro2_source_preflight(files: list[Path], errors: list[str]) -> Non
             errors.append(cleaned.removeprefix("ERROR: ").strip())
 
 
+def validate_taro2_render_scope(files: list[Path], errors: list[str]) -> None:
+    """Reject render patterns known to compile into Taro 2 white screens."""
+    validator = Path(__file__).with_name("validate_taro2_render_scope.py")
+    for path in files:
+        if path.suffix not in {".js", ".jsx"}:
+            continue
+        result = subprocess.run(
+            [sys.executable, str(validator), str(path)],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode == 0:
+            continue
+        output = result.stderr.strip() or result.stdout.strip() or "Taro 2 render-scope validation failed"
+        for line in output.splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                errors.append(cleaned.removeprefix("ERROR: ").strip())
+
+
 def babel_scan(root: Path, files: list[Path], errors: list[str]) -> dict[str, dict]:
     if not files:
         return {}
@@ -277,6 +397,12 @@ def babel_scan(root: Path, files: list[Path], errors: list[str]) -> dict[str, di
     for file, details in metadata.items():
         if details.get("parseError"):
             errors.append(f"Syntax error in {file}: {details['parseError']}")
+        for issue in details.get("templateExpressionIssues") or []:
+            errors.append(
+                f"Unsafe Taro 2 template expression in {file}:{issue.get('line', 1)}: "
+                f"{issue.get('owner')} contains {issue.get('risk')}; precompute a final "
+                "scalar/list/boolean in JavaScript and let JSX/WXML consume only that value"
+            )
     return metadata
 
 
@@ -546,6 +672,7 @@ def main() -> int:
     validate_style_encoding_and_selectors(root, targets, errors)
     validate_maintainability_comments(files, errors)
     validate_taro2_source_preflight(files, errors)
+    validate_taro2_render_scope(files, errors)
     eslint_result = validate_eslint(root, files, errors, apply_fixes=not args.no_eslint_fix)
     # ESLint may rewrite source, so all syntax and contract evidence must use final bytes.
     metadata = babel_scan(root, files, errors)

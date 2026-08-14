@@ -20,6 +20,7 @@ JSX_CLASS_RE = re.compile(
 )
 RPX_LITERAL_RE = re.compile(r"(?<![\w-])-?(?:\d+(?:\.\d+)?|\.\d+)\s*rpx\b", re.I)
 INVALID_PX_CASE_TOKEN_RE = re.compile(r"(?<![A-Za-z])(?!PX\b)[Pp][Xx]\b")
+EXECUTABLE_UI_SUFFIXES = {".js", ".jsx", ".ts", ".tsx", ".css", ".scss"}
 
 
 def load_json(path: Path):
@@ -238,6 +239,18 @@ def validate_evidence(row, target, errors, miniapp_root=None):
     if not target_file or not target_file.is_file():
         errors.append(f"{source_id}: target_file missing/outside target")
         return None
+    if target_file.suffix.lower() not in EXECUTABLE_UI_SUFFIXES:
+        errors.append(
+            f"{source_id}: target_file {target_file.name!r} is not executable UI/style "
+            "evidence; point to real JSX/TSX/SCSS/CSS instead of an evidence manifest"
+        )
+        return None
+    if re.search(r"(?:^|[-_])(?:ui[-_])?evidence(?:[-_.]|$)", target_file.name, re.I):
+        errors.append(
+            f"{source_id}: target_file {target_file.name!r} is an evidence index, not "
+            "the rendered node/style implementation; point to real JSX/TSX/SCSS/CSS"
+        )
+        return None
     text = target_file.read_text(encoding="utf-8")
     locator = str(row.get("target_locator") or "")
     if not locator or locator not in text:
@@ -404,6 +417,41 @@ def validate_reverse_target_coverage(target, matrix_rows, errors):
         errors.append(f"target-visible-node has no source UI row: {item}")
 
 
+def validate_node_locator_cardinality(matrix_rows, errors):
+    """Reject fake UI coverage where unrelated source nodes share one generic locator.
+
+    A repeated locator is only legitimate when rows explicitly declare the same
+    ``shared_render_group`` (for example one mapped loop template). Without that
+    declaration, every source UI node needs distinct executable target evidence.
+    """
+    grouped = {}
+    for row in matrix_rows:
+        identifier = str(row.get("source_id") or "")
+        if row.get("kind") != "node" and not identifier.startswith("ui."):
+            continue
+        target_file = str(row.get("target_file") or "")
+        locator = str(row.get("target_locator") or "")
+        if not target_file or not locator:
+            continue
+        grouped.setdefault((target_file, locator), []).append(row)
+    for (target_file, locator), duplicate_rows in grouped.items():
+        if len(duplicate_rows) < 2:
+            continue
+        groups = {
+            str(row.get("shared_render_group") or "").strip()
+            for row in duplicate_rows
+        }
+        if len(groups) == 1 and "" not in groups:
+            continue
+        identifiers = [str(row.get("source_id") or "") for row in duplicate_rows]
+        errors.append(
+            "many-to-one UI evidence is not executable node coverage: "
+            f"{target_file} locator={locator!r} is reused by {len(identifiers)} "
+            f"source nodes ({', '.join(identifiers[:8])}); give each node a distinct "
+            "locator or declare one reviewed shared_render_group"
+        )
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Require source-backed target evidence for every UI node and visual fact"
@@ -516,6 +564,7 @@ def main():
 
     validate_target_px_source(target, errors)
     validate_reverse_target_coverage(target, matrix_rows, errors)
+    validate_node_locator_cardinality(matrix_rows, errors)
 
     summary = {
         "ui_nodes": len(nodes),

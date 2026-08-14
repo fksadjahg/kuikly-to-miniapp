@@ -299,6 +299,27 @@ def build_planning_brief(
             "by assigned category/source_id without loading the whole file"
         )
         save_json(brief_path, brief)
+    # A fixed sample count is not a byte guarantee: long source IDs, evidence
+    # paths, or component call-site locators can still push a legitimate large
+    # page above the 64 KiB worker-input contract. Keep the complete canonical
+    # indexes and shrink only this sampled brief until the serialized artifact
+    # fits. This preserves deterministic ordering and never drops source facts.
+    while brief_path.stat().st_size > MAX_PARALLEL_SHARED_INPUT_BYTES:
+        features = brief.get("features") or []
+        boundaries = brief.get("preserve_boundaries") or []
+        if not features and not boundaries:
+            break
+        if len(features) >= len(boundaries) and features:
+            brief["features"] = features[:-1]
+        elif boundaries:
+            brief["preserve_boundaries"] = boundaries[:-1]
+        brief["omitted_feature_count"] = max(
+            0, len(feature_index) - len(brief.get("features") or [])
+        )
+        brief["omitted_preserve_boundary_count"] = max(
+            0, len(preserve) - len(brief.get("preserve_boundaries") or [])
+        )
+        save_json(brief_path, brief)
     if brief_path.stat().st_size > MAX_PARALLEL_SHARED_INPUT_BYTES:
         raise SystemExit("planning brief still exceeds 64 KiB after deterministic compaction")
     return brief_path

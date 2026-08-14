@@ -51,8 +51,8 @@ Agent 扩散上下文。
 ## 构建前预检
 
 `validate_taro2_source.py` 在 ESLint/Babel/隔离构建之前拦截高频晚失败：本地组件名与 Taro builtin
-冲突、`this.props` rest 展开、文件级 ESLint 禁用、JSX-returning render/slot prop、observable
-集合被 `Array.isArray` 误判，以及内部业务 H5 误走普通 WebView。预检失败只修复命中源码，
+冲突、`this.props` rest 展开、文件级 ESLint 禁用、JSX-returning render/slot prop、本地导入的
+PascalCase 视图被直接函数调用、observable 集合被 `Array.isArray` 误判，以及内部业务 H5 误走普通 WebView。预检失败只修复命中源码，
 不启动构建或额外规划 Agent。Probe 仅为实际命中的 data-shape、overlay-presentation、
 authenticated-h5 增加对应阅读/合同切片，不改变八阶段，也不让无关页面承担场景成本。
 
@@ -63,5 +63,6 @@ authenticated-h5 增加对应阅读/合同切片，不改变八阶段，也不�
 严格 audit 和终态断言共同决定。
 
 Gate 优化只改变重复工作的执行方式：`gate-ab` 内部复用新鲜 checkpoint，Gate B 只派发
-`unresolved-decisions.json`，Gate C 先读 `validation-manifest.json`。没有交互合同可跳过 runtime
-执行器并记录 `not-applicable`，但不得跳过 Gate A/B/C 或 UI/交互/组件 strict parity。
+`unresolved-decisions.json`，Gate C 先读 `validation-manifest.json`。没有业务交互合同时，业务
+interaction 维度可记 `not-applicable`，但仍必须执行首屏 no-white-screen runtime；不得跳过
+Gate A/B/C 或 UI/交互/组件 strict parity。

@@ -157,7 +157,7 @@ def fix_file(path: Path) -> bool:
     changed = False
     # Reverse order keeps earlier method offsets stable.
     methods = list(validator.iter_render_methods(text))
-    for name, opening, closing, _body in reversed(methods):
+    for name, _parameters, opening, closing, _body in reversed(methods):
         if name.startswith("build"):
             continue
         text, method_changed = rewrite_method(text, opening, closing)

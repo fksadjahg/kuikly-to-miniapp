@@ -12,6 +12,7 @@ from pathlib import Path
 
 
 SCENARIO_KINDS = {
+    "first-screen",
     "initial-loading",
     "content",
     "empty",
@@ -23,6 +24,7 @@ SCENARIO_KINDS = {
     "navigation",
     "custom",
 }
+FIRST_SCREEN_ID = "__first_screen__"
 
 
 def read_json(path: Path):
@@ -42,19 +44,25 @@ def expand_command(command: list[str], scenario: Path, output: Path) -> list[str
 
 
 def pending_results(contracts: dict, reason: str) -> dict:
+    interaction_rows = [
+        {
+            "interaction_id": item.get("interaction_id"),
+            "status": "pending-runtime",
+            "cases": [],
+        }
+        for item in contracts.get("interactions") or []
+        if item.get("delivery_tier", item.get("tier", "required"))
+        in {None, "required", "supporting"}
+    ]
     return {
         "schema_version": 1,
         "status": "pending-runtime",
         "reason": reason,
-        "results": [
-            {
-                "interaction_id": item.get("interaction_id"),
-                "status": "pending-runtime",
-                "cases": [],
-            }
-            for item in contracts.get("interactions") or []
-            if item.get("delivery_tier", "required") == "required"
-        ],
+        "results": [{
+            "interaction_id": FIRST_SCREEN_ID,
+            "status": "pending-runtime",
+            "cases": [],
+        }, *interaction_rows],
     }
 
 
@@ -83,8 +91,10 @@ def main() -> None:
     required_ids = {
         item.get("interaction_id")
         for item in contracts.get("interactions") or []
-        if item.get("delivery_tier", "required") == "required"
+        if item.get("delivery_tier", item.get("tier", "required"))
+        in {None, "required", "supporting"}
     }
+    required_ids.add(FIRST_SCREEN_ID)
     configured = {item.get("interaction_id") for item in scenario_document.get("scenarios") or []}
     missing = sorted(str(item) for item in required_ids - configured)
     if missing:
@@ -96,6 +106,18 @@ def main() -> None:
             raise SystemExit(f"scenario[{index}].steps must be non-empty")
         if not scenario.get("assertions"):
             raise SystemExit(f"scenario[{index}].assertions must be non-empty")
+        if scenario.get("interaction_id") == FIRST_SCREEN_ID:
+            assertion_types = {
+                item.get("type")
+                for item in scenario.get("assertions") or []
+                if isinstance(item, dict)
+            }
+            missing_assertions = {"visible-root", "no-console-error"} - assertion_types
+            if missing_assertions:
+                raise SystemExit(
+                    "first-screen scenario requires assertions: "
+                    + ", ".join(sorted(missing_assertions))
+                )
 
     results = []
     with tempfile.TemporaryDirectory(prefix="kuikly-runtime-") as temp_value:

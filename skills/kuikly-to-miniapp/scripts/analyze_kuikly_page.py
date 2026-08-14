@@ -52,6 +52,9 @@ ASSET_SYMBOL_RE = re.compile(
     r"ImageUri\.(?:commonAssets|pageAssets)\s*\(\s*"
     r"(?:[A-Za-z_][A-Za-z0-9_]*\.)*(?P<name>[A-Z][A-Z0-9_]*)"
 )
+ASSET_PARAMETER_CALL_RE = re.compile(
+    r"ImageUri\.(?:commonAssets|pageAssets)\s*\(\s*(?P<name>[a-z_][A-Za-z0-9_]*)\s*\)"
+)
 STRING_CONSTANT_RE = re.compile(
     r"(?m)^\s*(?:(?:private|internal|protected|public)\s+)?(?:const\s+)?val\s+"
     r"(?P<name>[A-Z][A-Z0-9_]*)\s*(?::\s*String)?\s*=\s*[\"'](?P<value>[^\"']+)[\"']"
@@ -63,11 +66,13 @@ STANDARD_TYPES = {
     "Array", "JSONObject", "JSONArray", "LinkedHashMap", "HashMap", "ArrayList",
     "HashSet", "StringBuilder", "StringBuffer", "CharSequence", "Number", "Byte",
     "Short", "Char", "Throwable", "Exception", "RuntimeException",
+    "IllegalArgumentException",
 }
 STANDARD_TYPES.update({"LinkedHashMap", "StringBuilder"})
 GENERIC_PROJECT_SYMBOLS = {
     "Module", "Config", "Constants", "Result", "State", "Event", "Builder",
     "Factory", "Provider", "Controller", "Manager", "Adapter", "Handler",
+    "TAttr", "TEvent",
 }
 
 BUILTIN_COMPONENTS = {
@@ -798,6 +803,7 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
             for candidate in by_package.get(package, set()):
                 for name in metadata[candidate]["index_declarations"]:
                     if re.search(rf"\b{re.escape(name)}\b", body):
+                        explicitly_imported.add(name)
                         reason = f"wildcard import {package} uses {name}"
                         resolved[candidate] = reason
                         edges.append(make_edge(
@@ -887,6 +893,11 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
     for token in set(re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", body)):
         # Explicit import is authoritative; skip reclassification as ambiguous.
         if token in explicitly_imported or token in GENERIC_PROJECT_SYMBOLS:
+            continue
+        # A qualified member such as TextColor.BlackColor, ApiPaths.GET_FOO,
+        # PageConfig.InventoryManage or wg.TransitionAnimation is resolved by
+        # its receiver/owner. The member name is not a standalone Kotlin type.
+        if re.search(rf"\b[A-Za-z_][A-Za-z0-9_]*\s*\.\s*{re.escape(token)}\b", body):
             continue
         resolve_named_symbol(
             path, token, body, metadata, by_simple,
@@ -1165,6 +1176,15 @@ def aggregate_analysis(source_files, metadata):
             for match in ASSET_SYMBOL_RE.finditer(text)
             if match.group("name") in unique_constants
         )
+        for parameter_match in ASSET_PARAMETER_CALL_RE.finditer(text):
+            parameter_name = parameter_match.group("name")
+            aggregate["assets"].update(
+                match.group(1)
+                for match in re.finditer(
+                    rf"\b{re.escape(parameter_name)}\s*=\s*[\"']([^\"']+)[\"']",
+                    text,
+                )
+            )
         aggregate["urls"].update(URL_RE.findall(text))
         flags["has_event_bus_usage"] |= any(token in text for token in ("wgEvent", "NotifyModule", "addNotify", "postNotify"))
         flags["has_async_logic"] |= any(token in text for token in ("async {", "suspend fun", "lifecycleScope"))
@@ -1717,6 +1737,90 @@ def render_context_bundle(source_files, metadata, analysis):
     return "\n".join(lines) + "\n"
 
 
+def render_bounded_context_bundle(source_files, metadata, analysis):
+    """Keep owned sources verbatim and external dependencies as auditable contracts.
+
+    The semantic analyzer reads the canonical paths from analysis.json, so this
+    bundle is the human/agent review artifact. Page-owned feature sources remain
+    complete. External framework/business dependencies keep their exact path,
+    declarations, reason, reachability and a bounded declaration excerpt with a
+    clear re-read instruction; the complete graph remains in analysis.json.
+    """
+    source_label = "Page" if analysis["source_kind"] == "page" else "Component"
+    project_root = Path(analysis["project_root"])
+    owned = [
+        item for item in source_files
+        if item.get("depth") != "reverse" and item.get("external_depth") == 0
+    ]
+    contracts = [item for item in source_files if item not in owned]
+    lines = [
+        f"# Kuikly {source_label} Source Context Bundle",
+        "",
+        f"Source kind: `{analysis['source_kind']}`",
+        f"Public identity: `{analysis['page_id']}`",
+        f"Requested source: `{analysis['source_path']}`",
+        f"Collected Kotlin files: {len(source_files)}",
+        f"Page-owned full sources: {len(owned)}",
+        f"External/reverse contract excerpts: {len(contracts)}",
+        "Collection truncated: `False`",
+        "",
+        "Page-owned reachable source is included verbatim. External and reverse-call-site "
+        "files are represented by reviewed contract excerpts; re-read the exact source path "
+        "before relying on private behavior not shown here. The complete dependency graph "
+        "and all candidates remain in analysis.json.",
+        "",
+        "## Dependency graph summary",
+        "",
+        f"Nodes: {len(analysis.get('dependency_graph', {}).get('nodes', []))}; "
+        f"edges: {len(analysis.get('dependency_graph', {}).get('edges', []))}. "
+        "See analysis.json for every edge and evidence location.",
+        "",
+        "## Source index",
+        "",
+    ]
+    for index, item in enumerate(source_files, 1):
+        mode = "full-source" if item in owned else "contract-excerpt"
+        lines.append(f"{index}. `{item['relative_path']}` — {mode}; {item['reason']}")
+    for index, item in enumerate(source_files, 1):
+        path = Path(item["path"])
+        text = metadata[path]["text"].rstrip()
+        if item not in owned:
+            excerpt_lines = []
+            for line_number, line in enumerate(text.splitlines(), 1):
+                stripped = line.strip()
+                is_header = stripped.startswith(("package ", "import ", "@"))
+                is_contract_declaration = (
+                    not re.match(r"^(?:private|protected)\b", stripped)
+                    and re.search(
+                        r"\b(?:class|interface|object|enum class|data class|fun|val|var)\b",
+                        stripped,
+                    )
+                )
+                if is_header or is_contract_declaration:
+                    bounded_line = line
+                    if len(bounded_line) > 600:
+                        bounded_line = bounded_line[:600] + " … [line excerpt truncated; re-read full source]"
+                    excerpt_lines.append(f"{line_number}: {bounded_line}")
+                if len(excerpt_lines) >= 36:
+                    break
+            text = "\n".join(excerpt_lines)
+        lines.extend([
+            "",
+            f"## Source {index}: {item['relative_path']}",
+            "",
+            f"Category: `{item['category']}`; dependency depth: `{item['depth']}`; "
+            f"external depth: `{item['external_depth']}`; reason: {item['reason']}.",
+        ])
+        if item not in owned:
+            lines.extend([
+                "",
+                f"Contract excerpt only. Full source: `{path}`. Re-read this file before "
+                "depending on private state, side effects, errors, settle order, or platform behavior.",
+            ])
+        lines.extend(["", "```kotlin", text, "```"])
+    return "\n".join(lines) + "\n"
+
+
 def write_context_bundle(output_path, content):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(content, encoding="utf-8")
@@ -2186,10 +2290,16 @@ def main():
     }
 
     context_content = ""
+    context_bundle_mode = "full-source"
     for _ in range(3):
         context_content = render_context_bundle(source_files, metadata, analysis)
         context_bytes = len(context_content.encode("utf-8"))
+        if context_bytes > MAX_SOURCE_CONTEXT_BYTES and analysis["source_kind"] == "page":
+            context_content = render_bounded_context_bundle(source_files, metadata, analysis)
+            context_bytes = len(context_content.encode("utf-8"))
+            context_bundle_mode = "owned-full-external-contract-excerpts"
         analysis["coverage"]["source_context_bytes"] = context_bytes
+        analysis["coverage"]["source_context_bundle_mode"] = context_bundle_mode
         context_blockers = [
             item
             for item in analysis["coverage"]["collection_blockers"]

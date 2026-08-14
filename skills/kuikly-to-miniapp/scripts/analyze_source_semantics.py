@@ -411,6 +411,10 @@ def enclosing_function(functions, path, text, index):
 
 def extract_params(sources, analysis):
     params = {}
+    framework_defaults = {
+        "String": '""', "Int": "0", "Long": "0", "Boolean": "false",
+        "Double": "0.0", "JSONObject": "null", "JSONArray": "null",
+    }
     for source in sources:
         text = source["text"]
         for match in PARAM_RE.finditer(text):
@@ -420,7 +424,9 @@ def extract_params(sources, analysis):
                 "name": name,
                 "type": match.group("type"),
                 "nullable": match.group("type") in {"JSONObject", "JSONArray"},
-                "default": (match.group("default") or "framework-default").strip(),
+                "default": (
+                    match.group("default") or framework_defaults.get(match.group("type"), "framework-default")
+                ).strip(),
                 "owner": owner_for(source["path"], analysis),
                 "read_sites": [],
                 "use_sites": [],
@@ -458,6 +464,8 @@ def infer_kotlin_type(initial, constants):
         return "String", resolved_initial
     if resolved_initial.startswith("wgRes."):
         return "String", resolved_initial
+    if resolved_initial.startswith(("wgCommonRes.", "wgRaw.")):
+        return "String", resolved_initial
     if resolved_initial.startswith(("ColorManager.", "Color(", "Color.")):
         return "Color", resolved_initial
     if resolved_initial.startswith("mutableMapOf"):
@@ -473,6 +481,15 @@ def infer_kotlin_type(initial, constants):
     constructor = re.match(r"([A-Za-z_][A-Za-z0-9_.]*)\s*\(", resolved_initial)
     if constructor:
         return constructor.group(1).split(".")[-1], resolved_initial
+    enum_member = re.fullmatch(
+        r"([A-Za-z_][A-Za-z0-9_.]*)\.[A-Z][A-Z0-9_]*(?:\.value)?",
+        resolved_initial,
+    )
+    if enum_member:
+        return "String" if resolved_initial.endswith(".value") else enum_member.group(1).split(".")[-1], resolved_initial
+    generic_constructor = re.match(r"([A-Za-z_][A-Za-z0-9_]*)\s*<(.+)>\s*\(", resolved_initial)
+    if generic_constructor:
+        return f"{generic_constructor.group(1)}<{generic_constructor.group(2)}>", resolved_initial
     return "unknown", resolved_initial
 
 
@@ -527,7 +544,15 @@ def extract_state(sources, analysis, functions):
                 initial = "custom-accessor"
             if not initial and match.group("kind") == "val":
                 continue
-            typ = (match.group("type") or "unknown").strip()
+            typ = (match.group("type") or "unknown").strip().rstrip(",").strip()
+            # Primary-constructor properties are initialized by their required
+            # constructor argument even when there is no '=' expression.
+            if not initial and typ != "unknown" and re.search(
+                rf"(?:class|data\s+class)\s+{re.escape(owner)}\s*\([^)]*\b{re.escape(name)}\s*:",
+                text,
+                re.S,
+            ):
+                initial = "required-constructor-argument"
             if typ == "unknown":
                 typ, initial = infer_kotlin_type(initial, constants)
             state[identifier] = {
@@ -1183,6 +1208,28 @@ def build_visual_content_inventories(view_tree, sources=None, collector_assets=N
                 if not asset_name and attribute in {"pageAssetPath", "commonAssetPath"}:
                     literal = re.fullmatch(r"[\"']([^\"']+)[\"']", resolved_expression)
                     asset_name = literal.group(1) if literal else None
+                # Helper parameter forwarding: resolve every literal supplied
+                # to the parameter at reachable call sites. This retains an
+                # atomic inventory entry per real local asset instead of
+                # treating ImageUri.pageAssets(imagePath) as unknowable.
+                dynamic_parameter_assets = []
+                dynamic_match = re.search(
+                    r"ImageUri\.(pageAssets|commonAssets)\s*\(\s*([a-z_][A-Za-z0-9_]*)\s*\)?",
+                    resolved_expression,
+                )
+                if not asset_name and dynamic_match:
+                    parameter_name = dynamic_match.group(2)
+                    for source in sources or []:
+                        for literal_match in re.finditer(
+                            rf"\b{re.escape(parameter_name)}\s*=\s*[\"']([^\"']+)[\"']",
+                            source["text"],
+                        ):
+                            dynamic_parameter_assets.append(literal_match.group(1))
+                    dynamic_parameter_assets = sorted(set(dynamic_parameter_assets))
+                    if len(dynamic_parameter_assets) == 1:
+                        asset_name = dynamic_parameter_assets[0]
+                    if dynamic_parameter_assets:
+                        kind = "page_assets" if dynamic_match.group(1) == "pageAssets" else "common_assets"
                 matches = sorted(local_matches.get(asset_name, set())) if asset_name else []
                 local_path = matches[0] if len(matches) == 1 else None
                 unresolved_static_symbol = (
@@ -1213,6 +1260,25 @@ def build_visual_content_inventories(view_tree, sources=None, collector_assets=N
                         "line": item.get("line") or location.get("line"),
                     }],
                 })
+                if len(dynamic_parameter_assets) > 1:
+                    base = assets.pop()
+                    for dynamic_index, dynamic_name in enumerate(dynamic_parameter_assets):
+                        dynamic_matches = sorted(local_matches.get(dynamic_name, set()))
+                        dynamic_path = dynamic_matches[0] if len(dynamic_matches) == 1 else None
+                        next_asset = dict(base)
+                        next_asset.update({
+                            "source_id": f"asset.{node_id}.{index}.{dynamic_index}",
+                            "resolved_source_ref": resolved_expression.replace(
+                                dynamic_match.group(2), f'"{dynamic_name}"', 1
+                            ),
+                            "resolution_chain": resolution_chain + [
+                                f"parameter:{dynamic_match.group(2)}={dynamic_name}"
+                            ],
+                            "asset_name": dynamic_name,
+                            "local_path": dynamic_path,
+                            "status": "source-resolved" if dynamic_path else "source-review-required",
+                        })
+                        assets.append(next_asset)
 
         if component.lower() in {"text", "richtext", "link"} or text_inputs:
             branches = []

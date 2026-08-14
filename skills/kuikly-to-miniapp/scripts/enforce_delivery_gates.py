@@ -11,6 +11,7 @@ from internal.validation_cache import run_validator
 
 
 PASS = {"pass", "passed", "verified", "equivalent", True}
+FIRST_SCREEN_ID = "__first_screen__"
 BUILD_HASH_IGNORED_NAMES = {"conversion-report.md"}
 
 
@@ -46,14 +47,36 @@ def evidence_manifest_entry(evidence: dict) -> dict:
     }
 
 
-def not_applicable(reason: str) -> dict:
-    return {"status": "not-applicable", "reason": reason, "execution": "skipped"}
-
-
 def failure_diagnostic(result, limit: int = 1200) -> str:
     if result is None or result.returncode == 0:
         return ""
     return (result.stdout or result.stderr).strip()[:limit]
+
+
+def validate_first_screen_runtime(document: dict) -> list[str]:
+    failures = []
+    if document.get("status") != "passed":
+        failures.append("runtime result document status must be passed")
+    rows = document.get("results") or []
+    row = next(
+        (item for item in rows if item.get("interaction_id") == FIRST_SCREEN_ID),
+        None,
+    )
+    if not row:
+        return [*failures, "first-screen runtime smoke result is missing"]
+    if row.get("status") != "passed":
+        failures.append("first-screen runtime smoke did not pass")
+    cases = row.get("cases") or []
+    if not cases:
+        failures.append("first-screen runtime smoke cases are empty")
+    for index, case in enumerate(cases):
+        if case.get("status") != "passed":
+            failures.append(f"first-screen case[{index}] did not pass")
+        if not case.get("evidence"):
+            failures.append(f"first-screen case[{index}] evidence is missing")
+        if case.get("console_errors") != []:
+            failures.append(f"first-screen case[{index}] console_errors must be []")
+    return failures
 
 def main():
     parser = argparse.ArgumentParser()
@@ -100,7 +123,9 @@ def main():
         and item.get("delivery_tier", item.get("tier", "required"))
         in {None, "required", "supporting"}
     ]
-    runtime_required = bool(required_interactions)
+    # Every converted target needs a first-screen no-white-screen smoke, even
+    # when its resolved business interaction set is empty.
+    runtime_required = True
 
     try:
         build_evidence = json.loads(Path(args.build_evidence).read_text(encoding="utf-8"))
@@ -348,15 +373,30 @@ def main():
     if args.runtime_results and args.runtime_unavailable:
         try:
             pending_runtime = json.loads(Path(args.runtime_results).read_text(encoding="utf-8"))
-            expected_statuses = (
-                {"pending-runtime"} if runtime_required
-                else {"not-applicable", "pending-runtime"}
-            )
+            expected_statuses = {"pending-runtime"}
             if pending_runtime.get("status") not in expected_statuses:
                 failures.append("runtime-unavailable requires explicit pending-runtime results")
+            first_screen = next(
+                (
+                    item for item in pending_runtime.get("results") or []
+                    if item.get("interaction_id") == FIRST_SCREEN_ID
+                ),
+                None,
+            )
+            if not first_screen or first_screen.get("status") != "pending-runtime":
+                failures.append(
+                    "runtime-unavailable results must preserve a pending first-screen smoke"
+                )
         except (OSError, json.JSONDecodeError) as exc:
             failures.append(f"pending runtime evidence is unreadable: {exc}")
     elif args.runtime_results and runtime_required:
+        try:
+            runtime_document = json.loads(
+                Path(args.runtime_results).read_text(encoding="utf-8")
+            )
+            failures.extend(validate_first_screen_runtime(runtime_document))
+        except (OSError, json.JSONDecodeError) as exc:
+            failures.append(f"runtime evidence is unreadable: {exc}")
         runtime_cmd = [
             sys.executable,
             str(script_dir / "interaction_contracts.py"),
@@ -379,7 +419,7 @@ def main():
         validator_evidence["interaction_runtime"] = runtime_result.evidence
         if runtime_result.returncode:
             failures.append("runtime scenario evidence failed interaction contracts")
-    elif not args.runtime_unavailable and runtime_required:
+    elif runtime_required and not args.runtime_unavailable:
         failures.append("runtime scenario results are required when runtime is available")
     parity_cmd = [
         sys.executable, str(script_dir / "parity_three_step_check.py"),
@@ -429,10 +469,6 @@ def main():
                 "execution": "deferred",
                 "reason": "runtime environment unavailable",
             }
-    else:
-        manifest_checks["interaction_runtime"] = not_applicable(
-            "resolved interaction contract set is empty"
-        )
     manifest_path = (
         Path(args.manifest_out).resolve()
         if args.manifest_out

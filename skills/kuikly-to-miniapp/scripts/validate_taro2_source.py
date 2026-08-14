@@ -47,6 +47,26 @@ OBSERVABLE_FIELD_RE = re.compile(
 ARRAY_IS_ARRAY_RE = re.compile(
     r"Array\.isArray\(\s*(?:this\.)?(?P<name>[A-Za-z_$][\w$]*)\s*\)"
 )
+NUMERIC_METRIC_TRUTHY_FALLBACK_RE = re.compile(
+    r"(?:\.\s*|\[\s*['\"])(?P<name>"
+    r"currentPeriod|previousPeriod|mainData|subData|diffPercent|"
+    r"(?:[A-Za-z_$][\w$]*(?:Count|Amount|Total|Price|Quantity|Number|Num))"
+    r")(?:(?=['\"]\s*\])|\b)"
+    r"(?:['\"]\s*\])?\s*\|\|\s*(['\"])--\2"
+)
+CLASS_COMPONENT_RE = re.compile(
+    r"\bclass\s+(?P<name>[A-Z][A-Za-z0-9_$]*)\s+extends\s+"
+    r"(?:(?:Taro|React)\.)?(?:Pure)?Component\b"
+)
+FUNCTION_COMPONENT_RE = re.compile(
+    r"\bfunction\s+(?P<name>[A-Z][A-Za-z0-9_$]*)\s*\([^)]*\)\s*\{"
+    r"(?=[\s\S]{0,4000}?\breturn\s*(?:\(\s*)?<)"
+)
+ARROW_COMPONENT_RE = re.compile(
+    r"\b(?:const|let|var)\s+(?P<name>[A-Z][A-Za-z0-9_$]*)\s*=\s*"
+    r"(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*"
+    r"(?:(?:\(\s*)?<|\{(?=[\s\S]{0,4000}?\breturn\s*(?:\(\s*)?<))"
+)
 
 
 def line_for(text: str, offset: int) -> int:
@@ -74,10 +94,16 @@ def imported_local_names(spec: str) -> set[str]:
 def validate_file(path: Path) -> list[str]:
     text = path.read_text(encoding="utf-8", errors="replace")
     errors = []
+    imported_pascal_names = set()
     for match in IMPORT_RE.finditer(text):
         source = match.group("source")
         if source == "@tarojs/components":
             continue
+        if source.startswith((".", "@/")):
+            imported_pascal_names.update(
+                name for name in imported_local_names(match.group("spec"))
+                if re.fullmatch(r"[A-Z][A-Za-z0-9_$]*", name)
+            )
         collisions = imported_local_names(match.group("spec")) & TARO_COMPONENT_NAMES
         for name in sorted(collisions):
             if re.search(rf"<\s*{re.escape(name)}\b", text):
@@ -85,6 +111,32 @@ def validate_file(path: Path) -> list[str]:
                     f"{path}:{line_for(text, match.start())}: local component import {name!r} "
                     "collides with a Taro built-in; alias it (for example WgRadio)"
                 )
+    code_without_imports = list(text)
+    for match in IMPORT_RE.finditer(text):
+        code_without_imports[match.start():match.end()] = " " * (match.end() - match.start())
+    callable_text = "".join(code_without_imports)
+    for pattern in (CLASS_COMPONENT_RE, FUNCTION_COMPONENT_RE, ARROW_COMPONENT_RE):
+        imported_pascal_names.update(match.group("name") for match in pattern.finditer(text))
+    for name in sorted(imported_pascal_names):
+        direct_call = next(
+            (
+                match
+                for match in re.finditer(
+                    rf"(?<![\w$.]){re.escape(name)}\s*\(", callable_text
+                )
+                if not re.search(
+                    r"\b(?:new|function)\s*$", callable_text[:match.start()]
+                )
+            ),
+            None,
+        )
+        if direct_call:
+            errors.append(
+                f"{path}:{line_for(text, direct_call.start())}: PascalCase JSX view "
+                f"{name!r} is called as a plain function; Taro 2 may lower a JSX view to a "
+                "class and throw 'Cannot call a class as a function'. Render it as "
+                f"<{name} /> or rename a non-component helper to camelCase"
+            )
     for match in REST_PROPS_RE.finditer(text):
         errors.append(
             f"{path}:{line_for(text, match.start())}: rest destructuring from this.props is unsafe "
@@ -134,6 +186,13 @@ def validate_file(path: Path) -> list[str]:
             f"ObservableArray field {match.group('name')!r}; normalize observable/array-like "
             "collections at the data boundary (for example with slice/Array.from) and "
             "preserve empty/populated behavior"
+        )
+    for match in NUMERIC_METRIC_TRUTHY_FALLBACK_RE.finditer(text):
+        errors.append(
+            f"{path}:{line_for(text, match.start())}: numeric metric "
+            f"{match.group('name')!r} uses a truthy fallback to '--', so valid 0 becomes "
+            "missing data; normalize null/undefined/empty string explicitly and preserve "
+            "numeric or string zero"
         )
     return errors
 

@@ -276,7 +276,7 @@ def run_stage(
     artifact_validation = (
         validate_compiled_target(target_lock) if stage_id == "build" else None
     )
-    if result.returncode == 2:
+    if result.returncode == 2 and stage_id in {"gate-ab", "implementation"}:
         status = "waiting-codex"
     else:
         status = (
@@ -378,6 +378,13 @@ def main() -> None:
                 "complete pipeline config is missing stages: " + ", ".join(missing)
             )
         target_lock = normalize_target_lock(config.get("target_lock"), cwd)
+        manual_stages = [stage.get("id") for stage in stages if stage.get("manual")]
+        if manual_stages:
+            raise SystemExit(
+                "complete pipeline configs cannot use existence-only manual stages; "
+                "regenerate the config with implementation receipt validation: "
+                + ", ".join(str(item) for item in manual_stages)
+            )
         build_stage = next(item for item in stages if item.get("id") == "build")
         for key in ("hash_paths", "artifact_paths", "evidence_out"):
             if not build_stage.get(key):

@@ -256,8 +256,9 @@ python3 scripts/finalize_conversion_report.py \
 
 Gate C 同时写出 `validation-manifest.json`，仅汇总 build 与各 validator 的 pass/fail、
 executed/reused、input/output/command hash 和耗时；Agent 默认先读 manifest，不读取所有证据。
-resolved interaction contract 集为空时 runtime 执行器记录 `not-applicable`，但 strict parity
-仍校验 UI、interaction、component 三个结构和已有证据，不提供调用方跳过维度的开关。
+resolved business interaction contract 集为空时 interaction 维度可记录 `not-applicable`，但
+runtime 仍需执行 `__first_screen__` no-white-screen smoke；strict parity 继续校验 UI、interaction、
+component 三个结构和已有证据，不提供调用方跳过维度的开关。
 
 ## 2. 接入点
 

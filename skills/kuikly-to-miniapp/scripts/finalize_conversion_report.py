@@ -13,7 +13,6 @@ This wrapper:
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import subprocess
 import sys
@@ -50,6 +49,15 @@ def write_blocked_md(path: Path, source: str, reasons: list, stage: str):
         ]
     )
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def report_was_written(path: Path, previous_mtime_ns) -> bool:
+    """A deterministic audit may rewrite identical bytes; use file activity, not content hash."""
+    if not path.exists():
+        return False
+    if previous_mtime_ns is None:
+        return True
+    return path.stat().st_mtime_ns != previous_mtime_ns
 
 
 def main():
@@ -89,11 +97,7 @@ def main():
         output_md = mapping_path.with_name("conversion-report.md")
     output_md.parent.mkdir(parents=True, exist_ok=True)
     source = args.source or "unknown"
-    previous_md_hash = (
-        hashlib.sha256(output_md.read_bytes()).hexdigest()
-        if output_md.exists()
-        else None
-    )
+    previous_md_mtime_ns = output_md.stat().st_mtime_ns if output_md.exists() else None
 
     cmd = [
         sys.executable,
@@ -124,15 +128,10 @@ def main():
     if stderr:
         print(stderr, file=sys.stderr)
 
-    current_md_hash = (
-        hashlib.sha256(output_md.read_bytes()).hexdigest()
-        if output_md.exists()
-        else None
-    )
     # A failing audit must replace a stale report from an earlier session.
     audit_did_not_write = (
         not output_md.exists()
-        or (result.returncode != 0 and current_md_hash == previous_md_hash)
+        or (result.returncode != 0 and not report_was_written(output_md, previous_md_mtime_ns))
     )
     if audit_did_not_write:
         reasons = []

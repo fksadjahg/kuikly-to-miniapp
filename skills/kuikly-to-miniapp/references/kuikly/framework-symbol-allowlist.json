@@ -18,6 +18,7 @@
     "SnapshotModule", "PerformanceModule", "BridgeModule"
   ],
   "kotlin_stdlib_noise": [
+    "IllegalArgumentException",
     "String", "Int", "Long", "Float", "Double", "Boolean", "List", "Map", "Set",
     "Pair", "Unit", "Any", "JSONObject", "JSONArray", "ViewBuilder", "Color",
     "Animation", "PagerScope", "ComposeView", "ComposeAttr", "ComposeEvent",

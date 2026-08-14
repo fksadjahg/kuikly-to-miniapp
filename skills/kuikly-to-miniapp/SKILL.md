@@ -70,7 +70,8 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `gate-ab`：优先读取 `unresolved-decisions.json`，只修正列出的 source ID/规划任务；
   `gate-ab-checkpoints.json` 中仍新鲜的 refine/Gate A/resolve/Gate B 子检查点直接复用。
 - `implementation=waiting-codex`：逐项消费 `implementation_queue`，由单一写者完成目标代码，
-  同步 mapping evidence 后恢复。
+  为每个 source ID 在 `implementation-receipt.json` 写入真实 `target_file` 与 `locator`，同步
+  mapping evidence 后恢复。只有 `index.jsx/index.scss` 存在或全局符号搜索命中不算实现完成。
 - `needs-codex-repair` / `codex-repair-required`：读取失败阶段和
   `supervisor-state.json.next_action`，修复根因后执行同一配置：
 
@@ -142,6 +143,12 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 请求、路由或组件合同不得生成占位业务逻辑。每完成一项能力运行
 `sync_mapping_evidence.py`。
 
+完整流水线不得把 `implementation` 配成仅检查输出存在的 `manual: true` 阶段。当前
+`conversion-plan.json.implementation_queue` 的每个 source ID 都必须由
+`validate_implementation_receipt.py` 校验：回执的 queue hash 必须新鲜，状态为 `implemented`，
+且至少一个 `target_file + locator` 能在目标源码中反查。确定性 generator 可从刚生成的 UI
+source-target matrix 填回执；Codex 实现必须补真实定位符，不能用计划文本或无关同名符号冒充。
+
 实现必须遵守按能力路由后的 `mapping-rules.md` 与 `conversion-pitfalls.md`：
 
 - 目标页面、Store、API adapter 和组件保持单一写者。
@@ -154,6 +161,11 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
   禁止再乘 2；源码值、编译值和视口换算必须在矩阵中分开记录。
 - 新写或实质重写文件包含中文来源说明；生命周期、业务 action、请求 settle、适配器、
   imperative ref、复杂 render helper 和平台 workaround 说明职责、时序与约束。
+- Taro 2 自定义组件只能用 JSX `<Component />` 渲染，禁止 `Component()` 普通函数调用；非组件
+  helper 使用 camelCase 命名。条件所需的集合归一化、成员读取和函数计算必须先在 JS 中得到
+  稳定局部值/布尔值，JSX 分支只消费最终标量/列表/布尔标识；禁止让 `typeof`、函数调用、
+  `pageStore.*`、`(sources || []).length`、可选链或空值合并泄漏进编译 WXML 指令。JSX render
+  helper 禁止接收整个 Store，只传预计算后的 plain 值。
 - 自定义组件内部 class 的样式必须由该组件自身 import 并生成 WXSS，或有已验证的页面/app
   全局样式合同；父自定义组件的 SCSS 不能作为子组件内部样式证据，`addGlobalClass` 不能替代
   父→子组件隔离边界验证。
@@ -169,7 +181,8 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 3. 运行风险自适应 source-target 合同检查：本地资源按字节哈希核对；仅当源函数命中
    筛选/分组/排序等复杂变换时，核对谓词、分组键和排序字段见证。结果按输入 hash 缓存。
 4. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
-5. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；Taro
+5. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；编译 JS
+   中出现源码 prop 合同不存在的 `this.__props.*` 或空 `anonymousFuncN` 同样按白屏/交互风险失败；Taro
    输出“请先把 this.props 解构出来”的 renderBuild* 警告即失败，不得因进程退出码为 0 放行。
 6. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
 7. 执行 Gate C 与严格审计。
@@ -178,9 +191,13 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 `validation-evidence/`。Gate C 只复用命令实现、输入和输出均未变化的成功证据；失败证据、
 缺失产物和会原地更新 mapping 的 parity 检查不得复用。流水线分别记录 `analysis`、
 `target`、`artifacts` 输入组，只有实际失效的阶段重跑。
+Gate C/报告生成后只要目标源码或编译产物再次变化，旧 `validation-manifest.json`、报告和 pass
+状态立即失效，必须至少从 pre-delivery/build 恢复并重新达到 `complete`；不得把
+`codex-repair-required`、旧 hash 证据或手工重建后的产物交付给用户。
 Gate C 另生成紧凑 `validation-manifest.json` 作为首读索引；详细 stdout/stderr 与逐路径 hash
-仍留在 `validation-evidence/`。resolved interaction contract 集为空时 runtime runner 标记
-`not-applicable`，但 UI/interaction/component 三步 parity 不得省略。
+仍留在 `validation-evidence/`。无论 resolved business interaction contract 是否为空，runtime
+runner 都必须包含 `__first_screen__` 场景，断言根节点可见且 `console_errors=[]`；业务交互维度可
+`not-applicable`，但首屏 smoke、UI/interaction/component 三步 parity 不得省略。
 
 DevTools/真机不可用时，静态 UI 矩阵仍必须通过，interaction 保持
 `pending-runtime`，Gate C 标记 `static-only`；不得伪造 runtime pass 或未经固定样本测量的
