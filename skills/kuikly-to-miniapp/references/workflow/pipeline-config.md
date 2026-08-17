@@ -50,6 +50,10 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `gate-ab-checkpoints.json`：Gate A/B 内部 checkpoint 本轮 executed/reused 状态。
 - `unresolved-decisions.json`：Gate B 最小未决策增量，Agent 只消费其中 source IDs。
 - `validation-manifest.json`：Gate C 紧凑证据索引，详细证据仍在 `validation-evidence/`。
+- `devtools-launch-evidence.json`：微信开发者工具 CLI 启动命令、退出码、锁定路由和输入 hash。
+- `devtools-inspection-request.json`：GUI 检查清单、当前 hash 和回执模板；由 Codex 消费。
+- `devtools-runtime-receipt.json`：IDE/WXML/WXSS/console、首屏、截图、UI/交互差异和 cases 的
+  当前运行回执；不得由使用者手写。
 
 ## 3. target_lock
 
@@ -62,6 +66,7 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
   "source_kind": "component",
   "target_kind": "page",
   "page_slug": "warehouse-manage",
+  "page_path": "pages/warehouse-manage/index",
   "source_dir": "/absolute/miniapp/src/package-name/pages/warehouse-manage",
   "route": "package-name/pages/warehouse-manage/index",
   "compiled_root": "/tmp/kuikly-to-miniapp/warehouse-manage/target-build/weapp",
@@ -77,6 +82,9 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 必须把它指向工作区隔离产物。源码目录、路由和编译目录必须互相对应。Build 退出码为零但目标 JS/JSON/WXML
 不存在或为空时，状态必须为 `needs-codex-repair`，错误签名为
 `build-zero-without-target-artifacts`。
+页面目标可位于已注册分包内的任意明确目录；`page_path` 保存相对分包根、以 `index` 结尾的
+实际页面路径，`source_dir`、`route` 和 `compiled_dir` 必须由它一致推导。旧配置缺省时兼容
+推导为 `pages/<page_slug>/index`。
 
 ## 4. 阶段字段
 
@@ -113,9 +121,24 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的
 `blocked`，可以结束任务。
 
+终态断言不能只读取旧 `status=complete`：它必须重新加载同一 config，重算每阶段输入 hash、
+命令 fingerprint、输出存在性和 Build 新鲜度，并确认完整流水线的 runtime 输入绑定
+`devtools-runtime-receipt.json`、输出包含 `runtime-results.json`。任一变化都令 terminal=false；
+监督器记录 `repairing-stale-terminal-evidence` 并自动从最早失效阶段重跑。
+
 `waiting-codex` 是可恢复暂停，不强制运行 finalize。mapping 输入哈希忽略 finalize 生成的顶层
 `audit` 投影，但仍包含 mapping entries、target evidence 和 parity 等语义字段，避免 audit 时间戳
 造成 Gate C/finalize 自失效循环。
+
+runtime 返回 `waiting-codex` 时监督器必须细分为 `waiting-devtools-inspection`：DevTools 已由
+`devtools_runtime_gate.py` 自动打开，`next_action.kind=inspect-wechat-devtools`。Codex 使用 GUI 控制
+清缓存重编译、进入锁定路由并填写真实运行回执；缺回执、旧 hash、IDE/WXML/WXSS/console 错误、
+首屏不可见或 UI/交互 unresolved differences 非空时不得进入 Gate C。目标源码修复会让旧回执
+失效并从 pre-delivery/build/runtime 重跑。
+
+完整转换的 runtime 永远必需，即使业务 interaction contract 集为空也必须执行
+`__first_screen__`、源/目标 UI 截图比较和 interaction parity。DevTools/GUI/源页基准不可用时记录
+外部 blocker；`runtime-unavailable` 只允许显式 partial/audit，不能生成 `status=complete`。
 
 ## 6. 自修复
 

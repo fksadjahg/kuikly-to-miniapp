@@ -125,8 +125,14 @@ def normalize_target_lock(value: object, cwd: Path) -> dict:
         value.get("compiled_root") or str(miniapp_root / "dist" / "weapp"), cwd
     )
     if target_kind == "page":
-        expected_source = (miniapp_root / "src" / package_root / "pages" / page_slug).resolve()
-        expected_route = f"{package_root}/pages/{page_slug}/index"
+        page_path = str(value.get("page_path") or f"pages/{page_slug}/index").strip("/")
+        page_path_value = Path(page_path)
+        if page_path_value.is_absolute() or ".." in page_path_value.parts or page_path_value.name != "index":
+            raise SystemExit(f"invalid target_lock.page_path: {page_path}")
+        expected_source = (
+            miniapp_root / "src" / package_root / page_path_value.parent
+        ).resolve()
+        expected_route = f"{package_root}/{page_path}"
     else:
         component_root = (miniapp_root / "src" / package_root / "components").resolve()
         try:
@@ -145,6 +151,7 @@ def normalize_target_lock(value: object, cwd: Path) -> dict:
         "page_slug": page_slug,
         "source_kind": source_kind,
         "target_kind": target_kind,
+        "page_path": page_path if target_kind == "page" else None,
         "source_dir": str(source_dir),
         "route": str(value.get("route") or "").strip("/") or None,
         "compiled_root": str(compiled_root),
@@ -188,7 +195,11 @@ def validate_compiled_target(target_lock: Optional[dict]) -> dict:
         try:
             app_config = read_json(app_json)
             package_root = target_lock["package_root"]
-            page_path = f"pages/{target_lock['page_slug']}/index"
+            page_path = target_lock["page_path"]
+            # targeted_taro_build 会把锁定分包页提升到隔离项目的 pages，避免复制整包；
+            # 真实项目仍由 pre-delivery 校验 subPackages 注册，两种形态都属于同一锁定路由。
+            flattened_route = f"{package_root}/{page_path}"
+            route_passed = flattened_route in (app_config.get("pages") or [])
             for package in app_config.get("subPackages") or app_config.get("subpackages") or []:
                 if str(package.get("root") or "").strip("/") == package_root:
                     route_passed = page_path in (package.get("pages") or [])

@@ -146,7 +146,11 @@ python3 scripts/interaction_contracts.py validate \
   --stage deliver
 ```
 
-每个 required 合同的 `verification.runtime` 必须为 `passed`，并至少有一个 case。测试应覆盖主成功路径，并按源码实际存在的失败、取消、权限、重复点击和返回刷新分支补充用例。DevTools/真机不可用时标 `pending-runtime`，不得宣称交互完全一致。
+每个 required 合同的 `verification.runtime` 必须为 `passed`，并至少有一个 case。测试应覆盖主成功
+路径，并按源码实际存在的失败、取消、权限、重复点击和返回刷新分支补充用例。完整转换由
+`devtools_runtime_gate.py` 自动打开微信开发者工具，并要求 IDE/WXML/WXSS/console 零错误、首屏
+可见、当前 hash 回执以及源/目标 interaction evidence；DevTools/GUI/源页基准不可用时形成外部
+blocker，不得用 `pending-runtime` 宣称完成。`pending-runtime` 只允许显式 partial/audit。
 
 ## 5. 导航专项规则
 

@@ -67,10 +67,11 @@ def infer_package(source: Path, miniapp: Path) -> str:
     )
 
 
-def run(*argv: str, cwd: Path | None = None, allow_blocked: bool = False) -> None:
+def run(*argv: str, cwd: Path | None = None, allow_blocked: bool = False) -> int:
     result = subprocess.run(list(argv), cwd=cwd, check=False)
     if result.returncode and not (allow_blocked and result.returncode == 2):
         raise SystemExit(result.returncode)
+    return result.returncode
 
 
 def run_checkpoint(
@@ -211,6 +212,8 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--target-kind", meta["target_kind"],
             "--mapping-output", str(mapping), "--interactions-output", str(interactions),
         ]
+        if meta.get("page_path"):
+            resolve_args.extend(["--page-path", meta["page_path"]])
         if meta.get("source_kind") == "page" and ui_outline.exists():
             resolve_args.extend(["--ui-outline", str(ui_outline)])
         resolve_inputs = [
@@ -354,26 +357,26 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         if contract_result.returncode:
             raise SystemExit(contract_result.returncode)
     elif stage == "runtime":
-        interaction_document = read_json(interactions)
-        required_contracts = [
-            item for item in interaction_document.get("interactions") or []
-            if isinstance(item, dict)
-            and item.get("delivery_tier", item.get("tier", "required"))
-            in {None, "required", "supporting"}
-        ]
-        if required_contracts:
-            run(
-                sys.executable, str(SCRIPT_DIR / "runtime_scenario_runner.py"),
-                "--contracts", str(interactions), "--output", str(work / "runtime-results.json"),
-                "--runtime-unavailable",
-            )
-        else:
-            write_json(work / "runtime-results.json", {
-                "schema_version": 1,
-                "status": "not-applicable",
-                "reason": "resolved interaction contract set is empty",
-                "required_contracts": 0,
-            })
+        route = str(meta.get("runtime_route") or "").strip("/")
+        if not route:
+            raise SystemExit("pipeline meta is missing runtime_route")
+        runtime_code = run(
+            sys.executable, str(SCRIPT_DIR / "devtools_runtime_gate.py"),
+            "--source", source, "--target", str(target),
+            "--project", str(meta["compiled_root"]),
+            "--compiled-target", str(meta["compiled_target"]),
+            "--route", route,
+            "--interaction-contracts", str(interactions),
+            "--mapping", str(mapping),
+            "--receipt", str(work / "devtools-runtime-receipt.json"),
+            "--request-out", str(work / "devtools-inspection-request.json"),
+            "--launch-evidence", str(work / "devtools-launch-evidence.json"),
+            "--output", str(work / "runtime-results.json"),
+            "--devtools-cli", str(meta["devtools_cli"]),
+            allow_blocked=True,
+        )
+        if runtime_code:
+            raise SystemExit(runtime_code)
     elif stage == "gate-c":
         run(
             sys.executable, str(SCRIPT_DIR / "enforce_delivery_gates.py"),
@@ -388,7 +391,6 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             "--validation-evidence-dir", str(validation_evidence),
             "--report-out", str(work / "gate-c.json"),
             "--manifest-out", str(work / "validation-manifest.json"),
-            "--runtime-unavailable",
         )
     elif stage == "finalize":
         selected_analysis = analysis if analysis.exists() else work / "source-analysis.json"
@@ -449,6 +451,11 @@ def main() -> None:
     parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY))
     parser.add_argument("--work-dir")
     parser.add_argument("--output")
+    parser.add_argument(
+        "--devtools-cli",
+        default="/Applications/wechatwebdevtools.app/Contents/MacOS/cli",
+        help="Absolute WeChat DevTools CLI path used by the mandatory runtime gate",
+    )
     parser.add_argument("--run", action="store_true")
     parser.add_argument(
         "--accept-contract-boundaries",
@@ -490,24 +497,37 @@ def main() -> None:
     if not (miniapp / "src" / package_root).is_dir() or f"root: '{package_root}'" not in app_text:
         raise SystemExit(f"subpackage is not registered in src/app.jsx: {package_root}")
     target_kind = args.target_kind
+    package_base = (miniapp / "src" / package_root).resolve()
     if args.target:
         explicit_target = Path(args.target).resolve()
-        package_base = miniapp / "src" / package_root
         if target_kind is None:
             if explicit_target == package_base / "pages" or (package_base / "pages") in explicit_target.parents:
                 target_kind = "page"
             elif explicit_target == package_base / "components" or (package_base / "components") in explicit_target.parents:
                 target_kind = "component"
+            elif package_base in explicit_target.parents:
+                target_kind = "page"
             else:
                 raise SystemExit(
-                    "cannot infer --target-kind; target must be under the locked package pages/ or components/"
+                    "cannot infer --target-kind; target must be inside the locked package root"
                 )
     target_kind = target_kind or source_kind
     target_parent = "pages" if target_kind == "page" else "components"
     expected = miniapp / "src" / package_root / target_parent / page_slug
     target = Path(args.target).resolve() if args.target else expected
-    if target_kind == "page" and target != expected:
-        raise SystemExit(f"target path must equal locked page path: {expected}")
+    page_path = None
+    if target_kind == "page":
+        try:
+            target_relative_to_package = target.relative_to(package_base)
+        except ValueError as error:
+            raise SystemExit(
+                f"page target must stay under locked package root: {package_base}"
+            ) from error
+        if not target_relative_to_package.parts or target_relative_to_package.parts[0] == "components":
+            raise SystemExit(f"page target must not use the component root: {target}")
+        if not args.target and target != expected:
+            raise SystemExit(f"target path must equal locked page path: {expected}")
+        page_path = (target_relative_to_package / "index").as_posix()
     if target_kind == "component":
         component_root = miniapp / "src" / package_root / "components"
         try:
@@ -533,11 +553,18 @@ def main() -> None:
     mapping = work / "mapping-inventory.resolved.json"
     inventory = work / "component-inventory.json"
     interactions = work / "interaction-contracts.resolved.json"
+    runtime_route = (
+        f"{package_root}/{page_path}"
+        if target_kind == "page" else "__kuikly_target__/index"
+    )
     meta = {
         "source": str(source), "miniapp_root": str(miniapp), "kuikly_root": str(Path(args.kuikly_root).resolve()),
         "package_root": package_root, "slug": page_slug, "target": str(target),
         "source_kind": source_kind, "target_kind": target_kind,
-        "compiled_target": str(compiled), "work_dir": str(work), "mode": mode,
+        "page_path": page_path,
+        "compiled_root": str(compiled_root), "compiled_target": str(compiled),
+        "runtime_route": runtime_route, "devtools_cli": str(Path(args.devtools_cli).resolve()),
+        "work_dir": str(work), "mode": mode,
         "accept_contract_boundaries": bool(args.accept_contract_boundaries),
     }
     meta_path = work / "pipeline-meta.json"
@@ -578,15 +605,27 @@ def main() -> None:
                     "resume_from": "build",
                     "match": ["build-zero-without-target-artifacts", "compiled-artifact-missing"],
                 },
+                {
+                    "code": "DEVTOOLS_RUNTIME_OR_PARITY_FAILED",
+                    "owner": "runtime-and-parity",
+                    "summary": "开发者工具、首屏、WXML/控制台或 UI/交互对比仍有失败项",
+                    "resume_from": "pre-delivery",
+                    "match": [
+                        "DevTools", "devtools\\.", "first_screen", "runtime result",
+                        "ui_comparison", "interaction_comparison", "wxml_errors",
+                        "wxss_errors", "console_errors",
+                    ],
+                },
             ]
         },
         "target_lock": {
             "miniapp_root": str(miniapp), "package_root": package_root, "page_slug": page_slug,
             "source_kind": source_kind,
             "target_kind": target_kind,
+            "page_path": page_path,
             "source_dir": str(target),
             "route": (
-                f"{package_root}/pages/{page_slug}/index"
+                f"{package_root}/{page_path}"
                 if target_kind == "page" else None
             ),
             "compiled_root": str(compiled_root), "compiled_dir": str(compiled),
@@ -634,14 +673,30 @@ def main() -> None:
              "hash_paths": [str(target)], "artifact_paths": [str(compiled)],
              "evidence_out": str(work / "build-evidence.json")},
             {"id": "runtime", "command": stage("runtime"),
-             "input_groups": {"analysis": [str(work / "interaction-contracts.resolved.json")]},
-             "outputs": [str(work / "runtime-results.json")]},
+             "input_groups": {
+                 "analysis": [str(work / "interaction-contracts.resolved.json"), str(mapping)],
+                 "target": [str(target)],
+                 "artifacts": [
+                     str(compiled), str(compiled_root / "app.json"),
+                     str(compiled_root / "project.config.json"),
+                     str(work / "devtools-runtime-receipt.json"),
+                     str(SCRIPT_DIR / "devtools_runtime_gate.py"),
+                 ],
+             },
+             "outputs": [
+                 str(work / "runtime-results.json"),
+                 str(work / "devtools-launch-evidence.json"),
+             ]},
             {"id": "gate-c", "command": stage("gate-c"),
              "input_groups": {
                  "analysis": [str(analysis), str(mapping), str(inventory), str(interactions),
                               str(work / "runtime-results.json")],
                  "target": [str(target)],
-                 "artifacts": [str(compiled), str(work / "build-evidence.json")],
+                 "artifacts": [
+                     str(compiled), str(work / "build-evidence.json"),
+                     str(work / "devtools-launch-evidence.json"),
+                     str(work / "devtools-runtime-receipt.json"),
+                 ],
              },
              "outputs": [str(work / "gate-c.json"), str(work / "validation-manifest.json")]},
             {"id": "finalize", "command": stage("finalize"),

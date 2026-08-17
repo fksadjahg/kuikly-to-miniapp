@@ -55,6 +55,54 @@ def failure_diagnostic(result, limit: int = 1200) -> str:
         return ""
     return (result.stdout or result.stderr).strip()[:limit]
 
+
+def validate_devtools_runtime_document(document: dict, build_evidence: dict) -> list[str]:
+    """Independently reject forged, stale, errored, or empty DevTools evidence."""
+    failures = []
+    if document.get("status") != "passed":
+        failures.append("DevTools runtime status must be passed")
+    if document.get("source") != "wechat-devtools-runtime-receipt":
+        failures.append("runtime results were not produced by devtools_runtime_gate.py")
+    if document.get("target_source_hash") != build_evidence.get("source_hash"):
+        failures.append("DevTools target_source_hash does not match current build evidence")
+    if document.get("compiled_target_hash") != build_evidence.get("artifact_hash"):
+        failures.append("DevTools compiled_target_hash does not match current build evidence")
+    devtools = document.get("devtools") or {}
+    if devtools.get("compile_status") != "passed":
+        failures.append("DevTools compile_status must be passed")
+    for key in ("compile_errors", "wxml_errors", "wxss_errors", "console_errors"):
+        if devtools.get(key) != []:
+            failures.append(f"DevTools {key} must be []")
+    first_screen = document.get("first_screen") or {}
+    if first_screen.get("visible") is not True:
+        failures.append("DevTools first screen must be visible")
+    if not isinstance(first_screen.get("root_nodes"), int) or first_screen.get("root_nodes", 0) <= 0:
+        failures.append("DevTools first screen must contain rendered root nodes")
+    for name in ("ui_comparison", "interaction_comparison"):
+        comparison = document.get(name) or {}
+        if comparison.get("status") not in {"passed", "accepted-difference"}:
+            failures.append(f"{name}.status must be passed or accepted-difference")
+        if comparison.get("unresolved_differences") != []:
+            failures.append(f"{name}.unresolved_differences must be []")
+    by_id = {
+        str(item.get("interaction_id")): item
+        for item in document.get("results") or []
+        if isinstance(item, dict) and item.get("interaction_id")
+    }
+    first_result = by_id.get("__first_screen__")
+    if not first_result or first_result.get("status") != "passed":
+        failures.append("DevTools runtime results require passed __first_screen__")
+    else:
+        cases = first_result.get("cases") or []
+        if not cases:
+            failures.append("DevTools __first_screen__ cases are empty")
+        for index, case in enumerate(cases):
+            if case.get("status") != "passed" or not case.get("evidence"):
+                failures.append(f"DevTools __first_screen__.cases[{index}] lacks passed evidence")
+            if case.get("console_errors") != []:
+                failures.append(f"DevTools __first_screen__.cases[{index}] console_errors must be []")
+    return failures
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--source-analysis", required=True)
@@ -345,6 +393,7 @@ def main():
             else "required interaction runtime contracts are incomplete"
         )
     runtime_result = None
+    devtools_runtime_failures = []
     if args.runtime_results and args.runtime_unavailable:
         try:
             pending_runtime = json.loads(Path(args.runtime_results).read_text(encoding="utf-8"))
@@ -356,31 +405,43 @@ def main():
                 failures.append("runtime-unavailable requires explicit pending-runtime results")
         except (OSError, json.JSONDecodeError) as exc:
             failures.append(f"pending runtime evidence is unreadable: {exc}")
-    elif args.runtime_results and runtime_required:
-        runtime_cmd = [
-            sys.executable,
-            str(script_dir / "interaction_contracts.py"),
-            "runtime",
-            "--contracts",
-            str(Path(args.interaction_contracts).resolve()),
-            "--results",
-            str(Path(args.runtime_results).resolve()),
-            "--output",
-            str(report_parent / "interaction-runtime-validation.json"),
-        ]
-        runtime_output = report_parent / "interaction-runtime-validation.json"
-        runtime_result = run_validator(
-            "interaction-runtime",
-            runtime_cmd,
-            inputs=[args.interaction_contracts, args.runtime_results],
-            outputs=[runtime_output],
-            evidence_path=evidence_dir / "interaction-runtime.json",
-        )
-        validator_evidence["interaction_runtime"] = runtime_result.evidence
-        if runtime_result.returncode:
-            failures.append("runtime scenario evidence failed interaction contracts")
-    elif not args.runtime_unavailable and runtime_required:
-        failures.append("runtime scenario results are required when runtime is available")
+    elif args.runtime_results:
+        try:
+            runtime_document = json.loads(
+                Path(args.runtime_results).read_text(encoding="utf-8")
+            )
+            devtools_runtime_failures = validate_devtools_runtime_document(
+                runtime_document, build_evidence
+            )
+            failures.extend(devtools_runtime_failures)
+        except (OSError, json.JSONDecodeError) as exc:
+            devtools_runtime_failures = [f"DevTools runtime evidence is unreadable: {exc}"]
+            failures.extend(devtools_runtime_failures)
+        if runtime_required:
+            runtime_cmd = [
+                sys.executable,
+                str(script_dir / "interaction_contracts.py"),
+                "runtime",
+                "--contracts",
+                str(Path(args.interaction_contracts).resolve()),
+                "--results",
+                str(Path(args.runtime_results).resolve()),
+                "--output",
+                str(report_parent / "interaction-runtime-validation.json"),
+            ]
+            runtime_output = report_parent / "interaction-runtime-validation.json"
+            runtime_result = run_validator(
+                "interaction-runtime",
+                runtime_cmd,
+                inputs=[args.interaction_contracts, args.runtime_results],
+                outputs=[runtime_output],
+                evidence_path=evidence_dir / "interaction-runtime.json",
+            )
+            validator_evidence["interaction_runtime"] = runtime_result.evidence
+            if runtime_result.returncode:
+                failures.append("runtime scenario evidence failed interaction contracts")
+    elif not args.runtime_unavailable:
+        failures.append("DevTools runtime results are required for every complete conversion")
     parity_cmd = [
         sys.executable, str(script_dir / "parity_three_step_check.py"),
         "--report", str(Path(args.mapping).resolve()),
@@ -412,6 +473,13 @@ def main():
             "source_hash": build_evidence.get("source_hash"),
             "artifact_hash": build_evidence.get("artifact_hash"),
         },
+        "devtools_runtime": {
+            "status": "pending-runtime" if args.runtime_unavailable else (
+                "pass" if not devtools_runtime_failures and args.runtime_results else "fail"
+            ),
+            "execution": "deferred" if args.runtime_unavailable else "evidence-verified",
+            "failures": devtools_runtime_failures,
+        },
     }
     for name, evidence in validator_evidence.items():
         if isinstance(evidence, list):
@@ -442,6 +510,7 @@ def main():
         "schema_version": 1,
         "policy": "Gate C evidence index; detailed evidence stays in validation-evidence/",
         "passed": not failures,
+        "devtools_runtime_required": not args.runtime_unavailable,
         "runtime_required": runtime_required,
         "required_interaction_contracts": len(required_interactions),
         "checks": manifest_checks,
@@ -456,6 +525,7 @@ def main():
         "stage": "deliver",
         "validation_scope": "static-only" if args.runtime_unavailable else "runtime-and-static",
         "runtime_pending": bool(args.runtime_unavailable and runtime_required),
+        "devtools_runtime_required": not args.runtime_unavailable,
         "runtime_required": runtime_required,
         "passed": not failures,
         "hard_failures": failures,
@@ -490,6 +560,10 @@ def main():
             failure_diagnostic(runtime_result)
             if runtime_result
             else "pending-runtime" if runtime_required else "not-applicable"
+        ),
+        "devtools_runtime_validation": (
+            "pending-runtime" if args.runtime_unavailable
+            else devtools_runtime_failures if devtools_runtime_failures else "passed"
         ),
         "parity_validation": failure_diagnostic(parity_result),
     }

@@ -13,6 +13,9 @@ Kotlin `@Page` 或 `ComposeView` 转换、同步或审计为业务等价的 Taro
 
 可选说明 `create|compare|sync|audit`、现有目标路径、分包、slug、共享组件修改权限和验证深度；
 使用者不需要编写 JSON、IR 或 mapping。
+显式页面目标可位于已注册分包内的任意目录；流水线会把相对分包根的实际 `page_path` 写入
+target lock，并用同一路径完成路由注册、隔离构建、runtime 和终态校验。未指定目标时仍默认
+生成到 `<package-root>/pages/<slug>`。
 
 - Skill 入口：[`skills/kuikly-to-miniapp/SKILL.md`](./skills/kuikly-to-miniapp/SKILL.md)
 - UI 默认提示：[`agents/openai.yaml`](./skills/kuikly-to-miniapp/agents/openai.yaml)
@@ -33,7 +36,7 @@ Kotlin `@Page` 或 `ComposeView` 转换、同步或审计为业务等价的 Taro
 | implementation | 确定性生成或 Codex 单写者实现，并同步 mapping evidence | [`mapping-rules.md`](./skills/kuikly-to-miniapp/references/mapping/mapping-rules.md) |
 | pre-delivery | 源码、单位、UTF-8/ASCII 样式标识、注释、ESLint、UI 与风险自适应语义/资产 source-target 合同 | [`delivery-validation.md`](./skills/kuikly-to-miniapp/references/validation/delivery-validation.md) |
 | build | 隔离构建目标依赖闭包，校验递归组件产物及 WXSS 编码/选择器安全 | [`miniapp-framework.md`](./skills/kuikly-to-miniapp/references/miniapp/miniapp-framework.md) |
-| runtime | 执行交互场景；不可用时保留真实 `pending-runtime` | [`interaction-parity.md`](./skills/kuikly-to-miniapp/references/mapping/interaction-parity.md) |
+| runtime | 自动打开微信开发者工具，检查 IDE/WXML/WXSS/console 与首屏，并循环收口源/目标 UI 和交互差异 | [`interaction-parity.md`](./skills/kuikly-to-miniapp/references/mapping/interaction-parity.md) |
 | gate-c | 独立重算 UI、交互、组件、差集和编译证据 | [`generation-gates.md`](./skills/kuikly-to-miniapp/references/workflow/generation-gates.md) |
 | finalize | 严格审计、中文报告和终态断言 | [`conversion-audit.md`](./skills/kuikly-to-miniapp/references/validation/conversion-audit.md) |
 
@@ -48,7 +51,19 @@ Kotlin `@Page` 或 `ComposeView` 转换、同步或审计为业务等价的 Taro
 Gate B 只把 `interaction-contracts.draft.json` 中明确标记为 `reviewed` 的事实叠加到重建合同，
 人工调用方复核可以稳定恢复，未复核事件仍保持阻断。
 预交付证据同步在找到目标符号时把 `planned`/`inherited` 收口为 `implemented`，并写入 `static-source-evidence`，避免 Gate C 把已实现条目误判成完全没有验证记录；该标记不冒充运行时验证。
+语义分析的资源常量解析优先使用 UI 节点所在 Kotlin 文件的同名符号，避免不同组件里的
+`ICON_*` 常量互相制造假歧义；无显式类型的布尔调用、枚举常量和泛型集合构造也会保留可审计类型。
+纯 `renderList`/`vfor*` 重复区若源码未声明刷新或分页，会记录明确的 not-present 结论；
+`return@renderList` 标签不再被误识别为第二个列表。
 组件覆盖检查把 Kuikly `Scroller` 视为 Taro `ScrollView` 的框架内联别名，编译证据仍要求非空 WXML。
+完整转换的 runtime 阶段调用微信开发者工具 CLI 自动打开工作区隔离产物；Codex 使用 GUI 控制
+清缓存重编译并进入锁定路由，保存编译面板、控制台、首屏、Kuikly 源页和小程序目标页截图。
+`devtools-runtime-receipt.json` 同时绑定 Kuikly 入口、目标源码、编译目标和 DevTools 工程 hash；
+IDE/WXML/WXSS/console 任一错误、首屏空白、截图缺失或 UI/交互未解决差异都会阻断并从
+pre-delivery/build/runtime 重新修复。没有业务交互也必须执行 `__first_screen__`；完整转换不接受
+`pending-runtime`/`static-only`，DevTools、GUI 或源页基准不可用时只能报告外部 blocker。
+终态断言还会重新计算所有阶段 fingerprint、输出和 Build/DevTools 回执新鲜度；旧
+`status=complete` 无法放行后续修改，监督器会自动重跑失效阶段。
 
 ## Reference 路由
 
@@ -80,7 +95,12 @@ Gate B 只把 `interaction-contracts.draft.json` 中明确标记为 `reviewed` �
 | 主入口 | `create_pipeline_config.py`、`conversion_supervisor.py`、`run_conversion_pipeline.py`、`finalize_conversion_report.py` | 创建、监督、恢复和收口完整转换 |
 | 分析/规划 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py`、`enforce_generation_gates.py` | 生成源事实与 Gate A/B 证据 |
 | 实现/集成 | `generate_taro_from_ir.py`、`sync_mapping_evidence.py`、`register_route.py` | 生成受支持合同并回填实现证据 |
-| 构建/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建、UI 矩阵反查与最终门禁 |
+| 构建/runtime/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`devtools_runtime_gate.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建、强制 DevTools/首屏/截图差异回执、UI 矩阵反查与最终门禁 |
+
+隔离构建会把锁定分包页提升为临时项目 `pages` 条目；流水线同时接受该扁平路由形态与真实项目
+`subPackages` 注册形态，但仍要求编译入口路径与锁定 `package_root/page_path` 完全一致。
+隔离产物的 DevTools 配置会规范为产物根目录 `./`、测试 AppID 和关闭域名校验，避免复制生产
+`miniprogramRoot` 或账号无生产 AppID 权限导致 GUI 把构建成功误报成 `app.json` 缺失。
 | 可选工具 | `batch_pages.py`、`generate_miniapp_page.py`、`self_heal_loop.py` | 仅用于显式批量脚手架、旧中性 scaffold 或已注册确定性修复器 |
 | 兼容入口 | `validate_output.sh` | 手工校验页面源码和已构建递归 WXML；默认流水线不调用，不能替代 Gate C |
 

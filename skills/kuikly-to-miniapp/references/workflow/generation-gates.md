@@ -16,7 +16,7 @@
 - `scripts/validate_ui_source_target_matrix.py`（`--draft` 生成草稿；默认模式独立反查）
 - `scripts/finalize_conversion_report.py`
 - `scripts/generate_miniapp_page.py`（默认接入门禁）
-- 页面专属 DevTools/真机 driver + `scripts/interaction_contracts.py runtime`
+- `scripts/devtools_runtime_gate.py` + GUI 控制 + `scripts/interaction_contracts.py runtime`
 - `references/kuikly/source-analysis-rules.md` Delivery Tiers、`references/workflow/staged-reading.md`
 
 ## 1. 三道硬门禁
@@ -214,8 +214,7 @@ python3 scripts/enforce_delivery_gates.py \
   --target <target> \
   --compiled-target <compiled-dir> \
   --report-out <target>/delivery-gates.json
-# 仅当 DevTools/真机确实不可用时追加 --runtime-unavailable；
-# 输出 validation_scope=static-only、runtime_pending=true，不冒充运行通过。
+# 完整转换禁止追加 --runtime-unavailable；该参数只用于显式 partial/audit。
 
 python3 scripts/finalize_conversion_report.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
@@ -235,8 +234,12 @@ python3 scripts/finalize_conversion_report.py \
 - **没有 `conversion-report.md` = 会话未完成**，即使 build 已通过
 - **没有完整 `parity_validation` 三步证据 = 不得宣称与 Kuikly 等价**；仅工程 build 通过不够
 - **逐节点源码矩阵永远必选**：每个源 UI 节点、条件、内容输入和视觉属性必须能在真实 JSX/SCSS 中定位；固定数值必须按 `designWidth/referenceViewport` 校验，不能只写 evidence 文案
-- DevTools/真机可用时，`parity_validation.ui` 还应包含同数据同视口截图；不可用时允许已通过的 `ui-source-target-validation.json` 作为 UI runtime 的确定性替代，但纯静态文字自评仍不允许
-- 整个运行环境不可用时显式使用 `enforce_delivery_gates.py --runtime-unavailable`：UI 仍须静态通过，interaction 保持 `pending-runtime`，组件静态覆盖须通过；Gate 输出必须标记 `validation_scope=static-only`/`runtime_pending=true`，禁止伪造 runtime pass
+- 完整转换的 `parity_validation.ui` 必须包含同数据同视口的 Kuikly 源页与小程序目标页截图；
+  `ui-source-target-validation.json` 不能替代真实 IDE/首屏/截图运行证据
+- `devtools_runtime_gate.py` 必须自动打开隔离项目，回执绑定当前目标/产物 hash，并证明
+  IDE/WXML/WXSS/console 零错误、首屏可见、required cases 通过、UI/交互 unresolved differences 为空
+- DevTools/GUI/源页基准不可用时形成外部 blocker；`--runtime-unavailable` 仅允许显式
+  partial/audit 保留 `static-only`，不得生成完整转换的完成结论
 - `enforce_delivery_gates.py` 必须独立核对 `validate_pre_delivery.py`、`adversarial_gap_check.py --require-evidence`、`compare_component_coverage.py --strict`、UI 静态验证和 `parity_three_step_check.py --strict`。除会原地更新 mapping 的 parity 外，可复用命令实现、全部输入和输出 hash 均未变化的成功 validator evidence；不得只信任报告中手写的 `status=pass`
 - `validate_output.sh` 只代表工程结构与编译产物通过，不能替代逐节点 UI 矩阵、可用时的截图对比或 Gate C
 - **audit 若 `visual.no-inventory`（无 visual/layout/style/asset 项）= 交付硬失败**，不得只把视觉分打成 null 后继续宣称完成
@@ -256,8 +259,9 @@ python3 scripts/finalize_conversion_report.py \
 
 Gate C 同时写出 `validation-manifest.json`，仅汇总 build 与各 validator 的 pass/fail、
 executed/reused、input/output/command hash 和耗时；Agent 默认先读 manifest，不读取所有证据。
-resolved interaction contract 集为空时 runtime 执行器记录 `not-applicable`，但 strict parity
-仍校验 UI、interaction、component 三个结构和已有证据，不提供调用方跳过维度的开关。
+resolved business interaction contract 集为空时只免除业务 case；runtime 仍必须运行
+`__first_screen__`、DevTools 编译/WXML/console 检查和源/目标 UI 对比，strict parity 仍校验
+UI、interaction、component 三个维度，不提供跳过开关。
 
 ## 2. 接入点
 
@@ -268,7 +272,7 @@ resolved interaction contract 集为空时 runtime 执行器记录 `not-applicab
 | 实现过程 | 每完成一项能力 → `sync_mapping_evidence.py` |
 | Gate C 前 | `adversarial_gap_check.py` + `parity_three_step_check.py`（UI/交互/组件） |
 | 会话结束 / 宣称完成 | Gate C（`finalize_conversion_report.py`） |
-| 运行验证 | 页面专属 driver 采集结果，`interaction_contracts.py runtime` 独立校验证据；结果写入 `parity_validation` |
+| 运行验证 | `devtools_runtime_gate.py` 自动打开 IDE，Codex GUI 检查并写 hash-bound 回执，`interaction_contracts.py runtime` 独立校验；结果写入 `parity_validation` |
 
 ## 3. 与普通大模型直转的差异
 
@@ -298,6 +302,7 @@ Kuikly 有什么（收集）
 - `adversarial-gap.json` / `adversarial-gap.md`：对抗审缺口
 - `mapping-inventory.resolved.json.audit`：工作区审计结构化结果（须含 asset_inventory / copy_matrix / extra-ui 覆盖）
 - `conversion-report.md`：中文验收/阻塞报告（强制存在）
-- `runtime-*.json`：拆分后的运行验证结果
+- `devtools-launch-evidence.json` / `devtools-inspection-request.json` / `devtools-runtime-receipt.json`：IDE 启动、GUI 检查请求与当前运行回执
+- `runtime-results.json`：首屏、UI/交互对比及 required interaction 运行结果
 
 视觉保真硬规则见 `references/mapping/mapping-rules.md` §7.4（**全局共性** A Asset Inventory / B Copy Matrix 全分支含默认 / C 无源不渲染）。新问题回写须抽象成共性，见 `references/mapping/conversion-pitfalls.md` 文首「回写规范」。

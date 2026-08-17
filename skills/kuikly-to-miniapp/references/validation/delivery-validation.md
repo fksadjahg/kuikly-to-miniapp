@@ -22,13 +22,17 @@
    未定义，也按样式隔离失败。禁止仅校验顶层页面后声称组件图通过。
    该轮复用同一次构建产物扫描 WXML 指令属性、WXSS UTF-8/ASCII 选择器和同分包入口，不另起
    全量 build；任何一个递归节点失败均按分包白屏风险阻断。
-7. 按 UI → 交互 → 组件执行三步 parity，再运行 required/supporting 对抗差集。
-8. `enforce_delivery_gates.py` 独立核对新鲜证据；`finalize_conversion_report.py --strict`
+7. `devtools_runtime_gate.py` 自动调用微信开发者工具 CLI 打开隔离产物。Codex 使用 GUI 控制清缓存
+   重编译、进入锁定路由，检查 IDE/WXML/WXSS/控制台与首屏，执行 required interactions，并在
+   同数据同视口下对照 Kuikly 原页面；真实截图、错误列表、case 与差异写入 hash-bound 回执。
+8. 按 UI → 交互 → 组件执行三步 parity，再运行 required/supporting 对抗差集。
+9. `enforce_delivery_gates.py` 独立核对新鲜证据；`finalize_conversion_report.py --strict`
    生成最终报告。
 
 Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、hash 变化或需要诊断时才打开
-`validation-evidence/` 的详细 stdout/stderr。没有 resolved interaction contract 时 runtime runner
-写 `not-applicable`，不制造 `pending-runtime`；三步 parity 仍全部执行。
+`validation-evidence/` 的详细 stdout/stderr。没有 resolved business interaction contract 时仍要
+执行 `__first_screen__`、IDE/WXML/WXSS/console 检查和源/目标 UI 对比，只免除业务 interaction case；
+三步 parity 仍全部执行。
 
 任何失败先进入“检查 → 安全 fixer → 重检 → Codex 修复 → 重检”。禁止关闭规则、添加
 全局 disable、忽略目标或伪造状态。相同残留连续三轮、工具无法恢复或确需外部产品决策时，
@@ -86,9 +90,30 @@ Gate C 首先读取 `validation-manifest.json` 的紧凑状态；只有失败、
 失败证据永不复用；会原地规范化 mapping 的 parity 检查每次 Gate C 重新执行。流水线分别记录
 `analysis`、`target`、`artifacts` 输入组和 `invalidated_groups`，未变化的下游阶段允许复用。
 
-运行环境可用时，每个 required interaction 至少一个场景，case 包含 `kind`、`steps`、
-`assertions`、非空 evidence 和 `console_errors=[]`。通用场景包括 loading、content、empty、
-error-retry、search、sort、modal、pagination 和 navigation。
+完整转换必须运行 `devtools_runtime_gate.py`。脚本先验证隔离项目与锁定路由，再调用
+`/Applications/wechatwebdevtools.app/Contents/MacOS/cli open --project <compiled-root>`；CLI 路径可
+通过总入口 `--devtools-cli` 覆盖。启动证据写入 `devtools-launch-evidence.json`。首次启动或旧回执
+hash 过期时写 `devtools-inspection-request.json`，监督器状态为 `waiting-devtools-inspection`；
+Codex 必须使用 GUI 控制完成请求，不得让使用者手写 JSON。
+
+`devtools-runtime-receipt.json` 必须分别绑定 Kuikly 入口、当前目标源码、编译目标和
+DevTools project hash 及锁定路由，并同时满足：
+
+- `compile_status=passed`，`compile_errors/wxml_errors/wxss_errors/console_errors=[]`；
+- 编译/WXML 面板截图、控制台截图和首屏截图是有效图片，首屏 `visible=true`、`root_nodes>0`；
+- 同数据同视口的 Kuikly 源页截图和目标页截图均存在；UI unresolved differences 为空；
+- source/target interaction evidence 非空，交互 unresolved differences 为空；
+- `__first_screen__` 与每个 required interaction 都有 passed case、非空 evidence、
+  `console_errors=[]`。
+
+任一错误或未解决差异会令 runtime 失败，监督器从 `pre-delivery` 发起 Codex 修复；目标源码改变后
+必须重新 build、重新打开 DevTools 并重做截图/交互，旧回执自动过期。完整转换不允许
+`runtime-unavailable` 或 `pending-runtime` 进入完成态；DevTools、GUI 控制或 Kuikly 原页基准确实
+不可用时只能形成外部 blocker。`--runtime-unavailable` 仅保留给用户明确要求的 partial/audit。
+
+每个 required interaction 至少一个场景，case 包含 `kind`、`steps`、`assertions`、非空 evidence
+和 `console_errors=[]`。通用场景包括 loading、content、empty、error-retry、search、sort、modal、
+pagination 和 navigation。
 
 driver 使用 argv-only：
 
@@ -96,8 +121,8 @@ driver 使用 argv-only：
 {"command":["node","/absolute/driver.js","{scenario}","{output}"]}
 ```
 
-环境不可用时 `runtime_scenario_runner.py --runtime-unavailable` 只生成 `pending-runtime`；
-Gate C 标记 `static-only`，不得写成 runtime passed。
+`runtime_scenario_runner.py` 仍可供显式 partial/audit 的外部 argv-only driver 使用，但不能替代
+完整转换的 DevTools IDE/WXML/首屏/源目标截图硬门禁。
 
 ## 4. 三步语义等价校验
 
@@ -108,8 +133,8 @@ Gate C 标记 `static-only`，不得写成 runtime passed。
 2. 生成矩阵并补齐目标文件、locator、property/value、渲染通道和换算依据。
 3. `validate_ui_source_target_matrix.py --strict` 从真实 JSX/SCSS 反查；固定值按配置中的
    design width/reference viewport 校验，动态值保留表达式证据。
-4. 运行环境可用时追加同账号、同数据、同视口截图；静态矩阵不能证明字体引擎、safe area、
-   图片解码和设备渲染。
+4. 完整转换必须追加同账号、同数据、同视口的 Kuikly 源页与小程序目标页截图；静态矩阵不能证明
+   字体引擎、safe area、图片解码和设备渲染。截图缺失或仍有未解决差异时继续修复并重跑。
 
 通过标准：每个 UI source ID 有目标证据/accepted difference，三条全局视觉规则通过，
 `ui-source-target-validation.json` 通过，`parity_validation.ui` 为 pass 或 accepted-difference。
@@ -122,8 +147,8 @@ fixture/runtime cases；“组件文件存在”不能替代区域在对应数�
 settle`。分别核对搜索、排序、弹层、列表入口、成功/失败/超时、返回参数和多 destination；
 相似路由不能代替源 Router/helper 合同。
 
-通过标准：`interaction_contracts.py validate --stage deliver` 通过；环境可用时 required cases
-有 runtime evidence；不可用时明确 `pending-runtime`。
+通过标准：`interaction_contracts.py validate --stage deliver` 通过；required cases 有当前
+DevTools runtime evidence。完整转换不接受 `pending-runtime`。
 
 ### Step 3：组件
 
@@ -136,8 +161,8 @@ settle`。分别核对搜索、排序、弹层、列表入口、成功/失败/�
   `impact` 和可执行 `target_expression`；Codex/agent/auto 自行接受无效。
 
 锚定浮层必须附固定 fixture 的几何验证，至少覆盖四方向、上下边界翻转、`left/top` rect 归一化、
-首次内容测量后再显现。DevTools 不可用时这些确定性场景仍需通过；点击按钮、关闭、重开与遮罩行为
-保持 `pending-runtime`，不得用 build 或静态矩阵代替。
+首次内容测量后再显现。这些确定性场景与 DevTools 中的点击、关闭、重开和遮罩行为都必须通过；
+完整转换中 DevTools 不可用时形成 blocker，不得用 build、静态矩阵或 `pending-runtime` 代替。
 
 禁止用裸 View 替代独立组件后仍标 reuse。跨分包组件必须验证入口、递归组件图和必要
 placeholder。`parity_validation.component.missing` 必须为空或全部具有已接受说明。
@@ -152,7 +177,8 @@ placeholder。`parity_validation.component.missing` 必须为空或全部具有�
   和 strict parity 均具有当前输入哈希绑定的成功证据。
 - loading 在成功、业务失败、网络失败、鉴权和超时分支均能结束。
 - missing、partial、未接受 contract-mismatch 和关键 unverified 为零。
-- DevTools/真机不可用的行为仍明确 pending，不被静态证据升级为 verified。
+- DevTools 已自动打开，IDE/WXML/WXSS/控制台错误为零，首屏可见，源/目标截图和 UI/交互差异
+  已收口；完整转换不得以 pending/static-only 代替。
 - `finalize_conversion_report.py --strict` 和终态断言通过；否则报告明确“不满足交付门禁”。
 
 缺少截图不得跳过静态 UI，也不得声称未经固定样本、固定视口、可复现评分测量的视觉百分比。

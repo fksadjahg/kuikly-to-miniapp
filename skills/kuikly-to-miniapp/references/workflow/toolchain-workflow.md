@@ -110,6 +110,7 @@ target lock 和耗时字段统一以 `pipeline-config.md` 为准。Gate A/B/C �
 - 完整转换默认覆盖 required + supporting。
 - 目标业务代码、共享 mapping、路由和报告保持单写者。
 - Build 只证明工程产物；UI、交互和组件 parity 分别验证。
-- runtime 不可用时保持 `pending-runtime`，不得冒充通过。
+- 完整转换必须自动打开 DevTools 并完成当前 hash 的 IDE/首屏/UI/交互回执；不可用时形成外部
+  blocker。`pending-runtime` 只属于显式 partial/audit，不得冒充通过。
 - 机器证据留工作区，目标目录必须存在中文 `conversion-report.md`。
 - 最终必须通过终态断言，或生成具有真实外部 blocker 的阻断审计。

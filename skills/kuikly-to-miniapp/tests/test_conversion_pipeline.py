@@ -78,6 +78,15 @@ class ConversionPipelineTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def write_fake_devtools_cli(self, path):
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "print(json.dumps({'opened': sys.argv[-3]}))\n",
+            encoding="utf-8",
+        )
+        path.chmod(0o755)
+
     def test_structural_ast_and_component_coverage(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-golden-") as temp_value:
             temp = Path(temp_value)
@@ -4130,12 +4139,16 @@ class DemoPage {
             meta = json.loads((work / "pipeline-meta.json").read_text())
             config = json.loads((work / "pipeline-config.json").read_text())
             build = next(item for item in config["stages"] if item["id"] == "build")
+            runtime = next(item for item in config["stages"] if item["id"] == "runtime")
             gate_ab = next(item for item in config["stages"] if item["id"] == "gate-ab")
             gate_c = next(item for item in config["stages"] if item["id"] == "gate-c")
             self.assertEqual(meta["source_kind"], "component")
             self.assertEqual(meta["target_kind"], "page")
             self.assertEqual(config["target_lock"]["route"], "package-a/pages/component-demo/action-sheet/index")
             self.assertEqual(build["command"][build["command"].index("--kind") + 1], "page")
+            self.assertEqual(meta["runtime_route"], "package-a/pages/component-demo/action-sheet/index")
+            self.assertTrue(any(item.endswith("devtools-runtime-receipt.json") for item in runtime["input_groups"]["artifacts"]))
+            self.assertTrue(any(item.endswith("devtools-launch-evidence.json") for item in runtime["outputs"]))
             self.assertTrue(any(item.endswith("gate-ab-checkpoints.json") for item in gate_ab["outputs"]))
             self.assertTrue(any(item.endswith("unresolved-decisions.json") for item in gate_ab["outputs"]))
             self.assertTrue(any(item.endswith("validation-manifest.json") for item in gate_c["outputs"]))
@@ -4152,6 +4165,37 @@ class DemoPage {
             default_meta = json.loads((default_work / "pipeline-meta.json").read_text())
             self.assertEqual(default_meta["target_kind"], "component")
             self.assertTrue(default_meta["target"].endswith("package-a/components/action-sheet"))
+
+    def test_page_source_accepts_explicit_flat_package_target(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-flat-page-target-") as temp_value:
+            temp = Path(temp_value)
+            miniapp = temp / "miniapp"
+            package = miniapp / "src" / "package-a"
+            package.mkdir(parents=True)
+            (miniapp / "src" / "app.jsx").write_text(
+                "const subPackages = [{ root: 'package-a', pages: ['friends/index'] }]\n",
+                encoding="utf-8",
+            )
+            source = temp / "FriendsPage.kt"
+            source.write_text("@Page(\"friends\")\nclass FriendsPage\n", encoding="utf-8")
+            target = package / "friends"
+            work = temp / "work"
+            self.run_script(
+                "create_pipeline_config.py", source,
+                "--miniapp-root", miniapp,
+                "--kuikly-root", temp,
+                "--package-root", "package-a",
+                "--target", target,
+                "--work-dir", work,
+            )
+            meta = json.loads((work / "pipeline-meta.json").read_text())
+            config = json.loads((work / "pipeline-config.json").read_text())
+            self.assertEqual(meta["target"], str(target.resolve()))
+            self.assertEqual(meta["page_path"], "friends/index")
+            self.assertEqual(meta["runtime_route"], "package-a/friends/index")
+            self.assertEqual(config["target_lock"]["page_path"], "friends/index")
+            self.assertEqual(config["target_lock"]["route"], "package-a/friends/index")
+            self.assertTrue(config["target_lock"]["compiled_dir"].endswith("package-a/friends"))
 
     def test_gate_checkpoint_reuses_only_fresh_success(self):
         sys.path.insert(0, str(SCRIPTS))
@@ -4234,32 +4278,192 @@ class DemoPage {
             self.assertEqual(delta["source_ids"], ["route.checkout"])
             self.assertNotIn("state.checked", json.dumps(delta))
 
-    def test_runtime_stage_marks_empty_contract_set_not_applicable(self):
-        sys.path.insert(0, str(SCRIPTS))
-        try:
-            spec = importlib.util.spec_from_file_location(
-                "create_pipeline_config_runtime", SCRIPTS / "create_pipeline_config.py"
-            )
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
-        finally:
-            sys.path.pop(0)
-        with tempfile.TemporaryDirectory(prefix="kuikly-runtime-na-") as temp_value:
+    def test_devtools_runtime_gate_opens_ide_and_requires_first_screen_receipt(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-devtools-wait-") as temp_value:
             temp = Path(temp_value)
-            (temp / "interaction-contracts.resolved.json").write_text(
-                json.dumps({"interactions": []}), encoding="utf-8"
+            source = temp / "Source.kt"
+            target = temp / "target"
+            project = temp / "weapp"
+            compiled = project / "package-a/pages/demo"
+            target.mkdir()
+            compiled.mkdir(parents=True)
+            source.write_text("class Source\n", encoding="utf-8")
+            (target / "index.jsx").write_text("export default 1\n", encoding="utf-8")
+            (project / "project.config.json").write_text("{}\n", encoding="utf-8")
+            (project / "app.json").write_text("{}\n", encoding="utf-8")
+            (compiled / "index.wxml").write_text("<view>ok</view>\n", encoding="utf-8")
+            contracts = temp / "interactions.json"
+            mapping = temp / "mapping.json"
+            contracts.write_text(json.dumps({"interactions": []}), encoding="utf-8")
+            mapping.write_text(json.dumps({"verification": {}, "parity_validation": {}}), encoding="utf-8")
+            fake_cli = temp / "devtools-cli"
+            self.write_fake_devtools_cli(fake_cli)
+            result = self.run_script_raw(
+                "devtools_runtime_gate.py",
+                "--source", source, "--target", target,
+                "--project", project, "--compiled-target", compiled,
+                "--route", "package-a/pages/demo/index",
+                "--interaction-contracts", contracts, "--mapping", mapping,
+                "--receipt", temp / "receipt.json",
+                "--request-out", temp / "request.json",
+                "--launch-evidence", temp / "launch.json",
+                "--output", temp / "runtime-results.json",
+                "--devtools-cli", fake_cli,
             )
-            meta = temp / "meta.json"
-            meta.write_text(json.dumps({
-                "source": str(temp / "Source.kt"),
-                "miniapp_root": str(temp / "miniapp"),
-                "work_dir": str(temp),
-                "target": str(temp / "target"),
-                "compiled_target": str(temp / "compiled"),
-            }), encoding="utf-8")
-            module.execute_stage("runtime", meta)
-            runtime = json.loads((temp / "runtime-results.json").read_text())
-            self.assertEqual(runtime["status"], "not-applicable")
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertEqual(json.loads((temp / "launch.json").read_text())["status"], "passed")
+            request = json.loads((temp / "request.json").read_text())
+            self.assertIn("__first_screen__", request["required_evidence"]["runtime_results"])
+            self.assertFalse((temp / "runtime-results.json").exists())
+
+    def test_devtools_runtime_gate_rejects_ide_errors_and_unresolved_differences(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-devtools-fail-") as temp_value:
+            temp = Path(temp_value)
+            args, request = self.prepare_devtools_runtime_fixture(temp)
+            screenshot = temp / "screen.png"
+            screenshot.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            receipt = request["receipt_template"]
+            receipt.update({"status": "passed"})
+            receipt["devtools"].update({
+                "compile_status": "passed", "wxml_errors": ["Bad attr wx:if"],
+                "compile_screenshot": str(screenshot),
+                "console_screenshot": str(screenshot),
+            })
+            receipt["first_screen"] = {
+                "visible": True, "root_nodes": 1, "screenshot": str(screenshot),
+            }
+            receipt["ui_comparison"].update({
+                "status": "passed", "source_screenshot": str(screenshot),
+                "target_screenshot": str(screenshot), "evidence": ["overlay"],
+                "unresolved_differences": ["header offset"],
+            })
+            receipt["interaction_comparison"].update({
+                "status": "passed", "source_evidence": ["source contract"],
+                "target_evidence": ["tap replay"],
+            })
+            receipt["results"] = [{
+                "interaction_id": "__first_screen__", "status": "passed",
+                "cases": [{
+                    "name": "first screen", "status": "passed",
+                    "evidence": [str(screenshot)], "console_errors": [],
+                }],
+            }]
+            Path(args[args.index("--receipt") + 1]).write_text(json.dumps(receipt), encoding="utf-8")
+            result = self.run_script_raw("devtools_runtime_gate.py", *args)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("wxml_errors", result.stdout)
+            self.assertIn("unresolved_differences", result.stdout)
+
+    def test_devtools_runtime_gate_accepts_fresh_clean_ui_and_interaction_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-devtools-pass-") as temp_value:
+            temp = Path(temp_value)
+            args, request = self.prepare_devtools_runtime_fixture(temp, interaction_id="interaction.search")
+            source_screen = temp / "source.png"
+            target_screen = temp / "target.png"
+            ide_screen = temp / "ide.png"
+            for path in (source_screen, target_screen, ide_screen):
+                path.write_bytes(b"\x89PNG\r\n\x1a\nfixture")
+            receipt = request["receipt_template"]
+            receipt["status"] = "passed"
+            receipt["devtools"].update({
+                "compile_status": "passed", "compile_screenshot": str(ide_screen),
+                "console_screenshot": str(ide_screen),
+            })
+            receipt["first_screen"] = {
+                "visible": True, "root_nodes": 3, "screenshot": str(target_screen),
+            }
+            receipt["ui_comparison"].update({
+                "status": "passed", "source_screenshot": str(source_screen),
+                "target_screenshot": str(target_screen), "evidence": ["same viewport overlay"],
+            })
+            receipt["interaction_comparison"].update({
+                "status": "passed", "source_evidence": ["Kuikly search contract"],
+                "target_evidence": ["DevTools search replay"],
+            })
+            receipt["results"] = [
+                {
+                    "interaction_id": identifier, "status": "passed",
+                    "cases": [{
+                        "name": identifier, "status": "passed",
+                        "evidence": [str(target_screen)], "console_errors": [],
+                    }],
+                }
+                for identifier in ("__first_screen__", "interaction.search")
+            ]
+            Path(args[args.index("--receipt") + 1]).write_text(json.dumps(receipt), encoding="utf-8")
+            result = self.run_script_raw("devtools_runtime_gate.py", *args)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            runtime = json.loads(Path(args[args.index("--output") + 1]).read_text())
+            self.assertEqual(runtime["status"], "passed")
+            mapping = json.loads(Path(args[args.index("--mapping") + 1]).read_text())
+            self.assertEqual(mapping["verification"]["runtime_no_white_screen"], "passed")
+            self.assertEqual(mapping["parity_validation"]["ui"]["status"], "pass")
+            contracts = json.loads(Path(args[args.index("--interaction-contracts") + 1]).read_text())
+            self.assertEqual(contracts["interactions"][0]["verification"]["runtime"], "passed")
+
+    def test_gate_c_independently_rejects_stale_or_errored_devtools_results(self):
+        module = self.load_script_module("enforce_delivery_gates.py")
+        build = {"source_hash": "target-v2", "artifact_hash": "artifact-v2"}
+        document = {
+            "status": "passed",
+            "source": "wechat-devtools-runtime-receipt",
+            "target_source_hash": "target-v1",
+            "compiled_target_hash": "artifact-v2",
+            "devtools": {
+                "compile_status": "passed", "compile_errors": [],
+                "wxml_errors": ["Bad attr wx:if"], "wxss_errors": [],
+                "console_errors": [],
+            },
+            "first_screen": {"visible": True, "root_nodes": 1},
+            "ui_comparison": {"status": "passed", "unresolved_differences": []},
+            "interaction_comparison": {"status": "passed", "unresolved_differences": []},
+            "results": [{
+                "interaction_id": "__first_screen__", "status": "passed",
+                "cases": [{
+                    "status": "passed", "evidence": ["screen.png"],
+                    "console_errors": [],
+                }],
+            }],
+        }
+        failures = module.validate_devtools_runtime_document(document, build)
+        self.assertTrue(any("target_source_hash" in item for item in failures))
+        self.assertTrue(any("wxml_errors" in item for item in failures))
+
+    def prepare_devtools_runtime_fixture(self, temp, interaction_id=None):
+        source = temp / "Source.kt"
+        target = temp / "target"
+        project = temp / "weapp"
+        compiled = project / "package-a/pages/demo"
+        target.mkdir()
+        compiled.mkdir(parents=True)
+        source.write_text("class Source\n", encoding="utf-8")
+        (target / "index.jsx").write_text("export default 1\n", encoding="utf-8")
+        (project / "project.config.json").write_text("{}\n", encoding="utf-8")
+        (project / "app.json").write_text("{}\n", encoding="utf-8")
+        (compiled / "index.wxml").write_text("<view>ok</view>\n", encoding="utf-8")
+        interaction = [] if interaction_id is None else [{
+            "interaction_id": interaction_id, "delivery_tier": "required", "verification": {},
+        }]
+        contracts = temp / "interactions.json"
+        mapping = temp / "mapping.json"
+        contracts.write_text(json.dumps({"interactions": interaction}), encoding="utf-8")
+        mapping.write_text(json.dumps({"verification": {}, "parity_validation": {}}), encoding="utf-8")
+        fake_cli = temp / "devtools-cli"
+        self.write_fake_devtools_cli(fake_cli)
+        args = [
+            "--source", str(source), "--target", str(target),
+            "--project", str(project), "--compiled-target", str(compiled),
+            "--route", "package-a/pages/demo/index",
+            "--interaction-contracts", str(contracts), "--mapping", str(mapping),
+            "--receipt", str(temp / "receipt.json"),
+            "--request-out", str(temp / "request.json"),
+            "--launch-evidence", str(temp / "launch.json"),
+            "--output", str(temp / "runtime-results.json"),
+            "--devtools-cli", str(fake_cli),
+        ]
+        first = self.run_script_raw("devtools_runtime_gate.py", *args)
+        self.assertEqual(first.returncode, 2, first.stdout + first.stderr)
+        return args, json.loads((temp / "request.json").read_text())
 
     def test_mapping_hash_ignores_finalize_audit_only(self):
         spec = importlib.util.spec_from_file_location(
@@ -4307,6 +4511,69 @@ class DemoPage {
             self.assertEqual(result.returncode, 2)
             self.assertFalse(finalize_marker.exists())
 
+    def test_supervisor_routes_runtime_pause_to_devtools_inspection(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-devtools-supervisor-") as temp_value:
+            temp = Path(temp_value)
+            receipt = temp / "devtools-runtime-receipt.json"
+            request = temp / "devtools-inspection-request.json"
+            request.write_text(json.dumps({
+                "receipt_path": str(receipt),
+                "locked_route": "package-a/pages/demo/index",
+            }), encoding="utf-8")
+            config = {
+                "scope": "partial",
+                "partial_reason": "test mandatory DevTools inspection pause",
+                "work_dir": str(temp),
+                "stages": [{
+                    "id": "runtime",
+                    "command": [sys.executable, "-c", "raise SystemExit(2)"],
+                    "outputs": [str(temp / "runtime-results.json")],
+                }],
+            }
+            config_path = temp / "pipeline.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            result = self.run_script_raw(
+                "conversion_supervisor.py", "supervise",
+                "--config", config_path, "--max-cycles", "1",
+            )
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            ledger = json.loads((temp / "supervisor-state.json").read_text())
+            self.assertEqual(ledger["status"], "waiting-devtools-inspection")
+            self.assertEqual(ledger["next_action"]["kind"], "inspect-wechat-devtools")
+            self.assertEqual(ledger["next_action"]["receipt"], str(receipt))
+
+    def test_terminal_assertion_rejects_stale_stage_inputs_after_complete(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-terminal-freshness-") as temp_value:
+            temp = Path(temp_value)
+            source = temp / "source.txt"
+            output = temp / "output.txt"
+            source.write_text("v1", encoding="utf-8")
+            config = {
+                "scope": "partial",
+                "partial_reason": "terminal freshness regression",
+                "work_dir": str(temp),
+                "stages": [{
+                    "id": "prepare",
+                    "command": [
+                        sys.executable, "-c",
+                        f"from pathlib import Path; Path({str(output)!r}).write_text('ok')",
+                    ],
+                    "input_groups": {"analysis": [str(source)]},
+                    "outputs": [str(output)],
+                }],
+            }
+            config_path = temp / "pipeline.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            run = self.run_script_raw("run_conversion_pipeline.py", "--config", config_path)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            state = temp / "pipeline-state.json"
+            fresh = self.run_script_raw("assert_terminal_delivery.py", "--state", state)
+            self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+            source.write_text("v2", encoding="utf-8")
+            stale = self.run_script_raw("assert_terminal_delivery.py", "--state", state)
+            self.assertEqual(stale.returncode, 1)
+            self.assertIn("stage prepare evidence is stale", stale.stdout)
+
     def test_semantic_analyzer_resolves_symbolic_local_asset_chain(self):
         spec = importlib.util.spec_from_file_location(
             "source_semantics_assets", SCRIPTS / "analyze_source_semantics.py"
@@ -4343,6 +4610,75 @@ class DemoPage {
             {"kind": "sort-field", "field": "shopNameInitial"},
             transform["witnesses"],
         )
+
+    def test_semantic_analyzer_uses_file_scoped_assets_and_infers_state_types(self):
+        spec = importlib.util.spec_from_file_location(
+            "source_semantics_scoped_assets", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        first = {
+            "path": Path("/tmp/First.kt"),
+            "text": 'const val ICON_VIP = "https://cdn.example.com/first.png"\n',
+        }
+        second = {
+            "path": Path("/tmp/Second.kt"),
+            "text": 'const val ICON_VIP = "https://cdn.example.com/second.png"\n',
+        }
+        view_tree = {"roots": [{
+            "id": "ui.Image.1", "component": "Image", "children": [],
+            "source_location": {"path": "/tmp/Second.kt", "line": 2},
+            "content_inputs": [{
+                "kind": "image", "attribute": "src", "expression": "ICON_VIP", "line": 2,
+            }],
+        }]}
+        assets, _ = module.build_visual_content_inventories(
+            view_tree, [first, second], []
+        )
+        self.assertEqual(
+            assets[0]["resolved_source_ref"],
+            '"https://cdn.example.com/second.png"',
+        )
+        self.assertEqual(assets[0]["asset_kind"], "cdn")
+
+        self.assertEqual(
+            module.infer_kotlin_type("!AppConfig.isIOS(", {}),
+            ("Boolean", "!AppConfig.isIOS("),
+        )
+        self.assertEqual(
+            module.infer_kotlin_type("FriendsSortType.TAG", {}),
+            ("FriendsSortType", "FriendsSortType.TAG"),
+        )
+        self.assertEqual(
+            module.infer_kotlin_type("HashMap<String, CommodityCountState>()", {}),
+            ("HashMap<String, CommodityCountState>", "HashMap<String, CommodityCountState>()"),
+        )
+
+    def test_semantic_analyzer_repeat_has_explicit_non_paginated_disposition(self):
+        spec = importlib.util.spec_from_file_location(
+            "source_semantics_repeat", SCRIPTS / "analyze_source_semantics.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        source = {
+            "path": Path("/tmp/Repeat.kt"),
+            "text": """
+class RepeatView {
+  fun body() {
+    View {
+      renderList({ items }) { item, _, _ ->
+        if (item == null) return@renderList
+        Text { attr { text(item.name) } }
+      }
+    }
+  }
+}
+""",
+        }
+        _, lists, _, _, _ = module.extract_ui_and_lists([source], [], [])
+        self.assertEqual(len(lists), 1)
+        self.assertEqual(lists[0]["refresh"], "not-present-in-source")
+        self.assertEqual(lists[0]["pagination"], "not-present-in-source")
 
     def test_collector_resolves_asset_name_passed_as_constant_argument(self):
         spec = importlib.util.spec_from_file_location(
@@ -4467,6 +4803,53 @@ const key = item.shopNameInitial[0];
                 "--target", target, "--output", output, "--json",
             )
             self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+
+    def test_pipeline_compiled_target_accepts_flattened_isolated_page_route(self):
+        spec = importlib.util.spec_from_file_location(
+            "run_conversion_pipeline_flattened_route",
+            SCRIPTS / "run_conversion_pipeline.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="pipeline-flat-route-") as value:
+            root = Path(value)
+            compiled_dir = root / "kuikly-basic-page/friends"
+            compiled_dir.mkdir(parents=True)
+            for suffix in ("js", "json", "wxml"):
+                (compiled_dir / f"index.{suffix}").write_text("{}", encoding="utf-8")
+            (root / "app.json").write_text(json.dumps({
+                "pages": ["kuikly-basic-page/friends/index"],
+            }), encoding="utf-8")
+            result = module.validate_compiled_target({
+                "compiled_dir": str(compiled_dir),
+                "compiled_root": str(root),
+                "target_kind": "page",
+                "package_root": "kuikly-basic-page",
+                "page_path": "friends/index",
+                "route": "kuikly-basic-page/friends/index",
+            })
+            self.assertTrue(result["passed"], result)
+
+    def test_targeted_build_normalizes_isolated_devtools_project(self):
+        spec = importlib.util.spec_from_file_location(
+            "targeted_taro_build_devtools_config",
+            SCRIPTS / "targeted_taro_build.py",
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with tempfile.TemporaryDirectory(prefix="target-build-devtools-") as value:
+            root = Path(value)
+            (root / "project.config.json").write_text(json.dumps({
+                "appid": "wx-production",
+                "miniprogramRoot": "dist/weapp/",
+                "setting": {"urlCheck": True},
+            }), encoding="utf-8")
+            module.normalize_devtools_project_config(root)
+            document = json.loads((root / "project.config.json").read_text(encoding="utf-8"))
+            self.assertEqual(document["appid"], "touristappid")
+            self.assertEqual(document["miniprogramRoot"], "./")
+            self.assertEqual(document["srcMiniprogramRoot"], "./")
+            self.assertFalse(document["setting"]["urlCheck"])
 
 
 if __name__ == "__main__":

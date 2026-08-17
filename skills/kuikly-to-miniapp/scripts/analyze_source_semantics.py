@@ -69,7 +69,7 @@ UI_START_RE = re.compile(
     r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\.)?"
     r"(?P<name>[A-Z][A-Za-z0-9_]+)\s*(?:\([^{}]*\))?\s*\{"
 )
-DIRECTIVE_RE = re.compile(r"\b(?P<name>vif|velseif|velse|vbind|vfor|vforIndex|vforLazy|renderList|renderLazyList)\s*(?:\((?P<args>[^)]*)\))?")
+DIRECTIVE_RE = re.compile(r"(?<!@)\b(?P<name>vif|velseif|velse|vbind|vfor|vforIndex|vforLazy|renderList|renderLazyList)\s*(?:\((?P<args>[^)]*)\))?")
 EVENT_HANDLER_RE = re.compile(
     r"\b(?P<name>on[A-Z][A-Za-z0-9_]*|click|doubleClick|longPress|pan|"
     r"touchDown|touchMove|touchUp|touchCancel|refresh|loadMore)\s*\{"
@@ -454,6 +454,8 @@ def infer_kotlin_type(initial, constants):
         return "Double", resolved_initial
     if resolved_initial in {"true", "false"}:
         return "Boolean", resolved_initial
+    if re.match(r"!\s*[A-Za-z_][A-Za-z0-9_.]*\s*\(", resolved_initial):
+        return "Boolean", resolved_initial
     if re.fullmatch(r'"(?:[^"\\]|\\.)*"', resolved_initial):
         return "String", resolved_initial
     if resolved_initial.startswith("wgRes."):
@@ -466,6 +468,19 @@ def infer_kotlin_type(initial, constants):
         return "MutableList", resolved_initial
     if resolved_initial.startswith("mutableSetOf"):
         return "MutableSet", resolved_initial
+    generic_constructor = re.match(
+        r"([A-Za-z_][A-Za-z0-9_.]*)\s*(<[^()]+>)\s*\(", resolved_initial
+    )
+    if generic_constructor:
+        return (
+            generic_constructor.group(1).split(".")[-1] + generic_constructor.group(2),
+            resolved_initial,
+        )
+    enum_value = re.fullmatch(
+        r"([A-Za-z_][A-Za-z0-9_.]*)\.[A-Z][A-Z0-9_]*", resolved_initial
+    )
+    if enum_value:
+        return enum_value.group(1).split(".")[-1], resolved_initial
     empty_collection = re.match(r"empty(List|Set|Map)<([^>]+)>\s*\(?", resolved_initial)
     if empty_collection:
         kind, generic = empty_collection.groups()
@@ -936,12 +951,16 @@ def extract_ui_and_lists(sources, functions, state_items):
                         ),
                         "refresh": (
                             "not-present-in-source"
-                            if directive.group("name") in {"vfor", "vforIndex"}
+                            if directive.group("name") in {
+                                "vfor", "vforIndex", "vforLazy", "renderList", "renderLazyList"
+                            }
                             else "unresolved"
                         ),
                         "pagination": (
                             "not-present-in-source"
-                            if directive.group("name") in {"vfor", "vforIndex"}
+                            if directive.group("name") in {
+                                "vfor", "vforIndex", "vforLazy", "renderList", "renderLazyList"
+                            }
                             else "unresolved"
                         ),
                         "data_chain": [],
@@ -1122,6 +1141,10 @@ def build_visual_content_inventories(view_tree, sources=None, collector_assets=N
     """
     assets = []
     symbols = build_asset_symbol_table(sources or [])
+    symbols_by_path = {
+        str(source["path"]): build_asset_symbol_table([source])
+        for source in (sources or [])
+    }
     local_matches = collector_asset_matches(collector_assets)
     copy_matrix = []
     stack = list((view_tree or {}).get("roots") or [])
@@ -1144,8 +1167,12 @@ def build_visual_content_inventories(view_tree, sources=None, collector_assets=N
             for index, item in enumerate(image_inputs):
                 expression = str(item.get("expression") or "unresolved")
                 attribute = str(item.get("attribute") or "")
+                scoped_symbols = {
+                    **symbols,
+                    **symbols_by_path.get(str(location.get("path") or ""), {}),
+                }
                 resolved_expression, resolution_chain = resolve_asset_expression(
-                    expression, symbols
+                    expression, scoped_symbols
                 )
                 lowered = resolved_expression.lower()
                 if "http://" in lowered or "https://" in lowered:
@@ -1167,7 +1194,7 @@ def build_visual_content_inventories(view_tree, sources=None, collector_assets=N
                 symbolic_call = LOCAL_ASSET_SYMBOL_CALL_RE.search(resolved_expression)
                 if not asset_name and symbolic_call:
                     argument, argument_chain = resolve_asset_expression(
-                        symbolic_call.group("symbol"), symbols
+                        symbolic_call.group("symbol"), scoped_symbols
                     )
                     resolution_chain.extend(argument_chain)
                     literal = re.fullmatch(r"[\"']([^\"']+)[\"']", argument)

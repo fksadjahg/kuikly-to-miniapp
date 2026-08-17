@@ -423,6 +423,10 @@ def main() -> None:
         help="Exact target source directory; defaults to the legacy package pages path",
     )
     parser.add_argument("--target-kind", choices=("page", "component"))
+    parser.add_argument(
+        "--page-path",
+        help="Route path relative to the package root, including the trailing index",
+    )
     parser.add_argument("--output", required=True)
     parser.add_argument("--mapping-output")
     parser.add_argument("--interactions-output")
@@ -707,6 +711,7 @@ def main() -> None:
             "source_dir": str(Path(args.miniapp_root).resolve() / target_rel),
             "source_kind": source_kind or "page",
             "kind": target_kind,
+            "page_path": args.page_path,
         },
         "work_units": draft.get("planning_units") or {},
         "blockers": planning_blockers,

@@ -669,11 +669,39 @@ def supervise(config_path: Path, max_cycles: int) -> int:
         }
         ledger["cycles"].append(cycle_record)
         if result.returncode == 0 and state.get("status") == "complete":
-            ledger["status"] = "complete"
-            ledger["next_action"] = None
+            terminal_assertion = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT_DIR / "assert_terminal_delivery.py"),
+                    "--state",
+                    str(state_path),
+                ],
+                cwd=work_dir,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cycle_record["terminal_assertion"] = {
+                "exit_code": terminal_assertion.returncode,
+                "stdout": terminal_assertion.stdout[-4000:],
+                "stderr": terminal_assertion.stderr[-4000:],
+            }
+            if terminal_assertion.returncode == 0:
+                ledger["status"] = "complete"
+                ledger["next_action"] = None
+                save_json(ledger_path, ledger)
+                print(json.dumps({"status": "complete", "state": str(ledger_path)}, ensure_ascii=False))
+                return 0
+            ledger["status"] = "repairing-stale-terminal-evidence"
+            ledger["next_action"] = {
+                "kind": "rerun-invalidated-stages",
+                "instruction": (
+                    "终态断言发现阶段输入、输出或 DevTools 回执已经过期；"
+                    "监督器将使用同一配置从最早失效阶段自动重跑。"
+                ),
+            }
             save_json(ledger_path, ledger)
-            print(json.dumps({"status": "complete", "state": str(ledger_path)}, ensure_ascii=False))
-            return 0
+            continue
         stage_id = state.get("resume_from")
         stage = (state.get("stages") or {}).get(stage_id or "", {})
         if state.get("status") == "waiting-codex" and stage_id == "gate-ab":
@@ -696,6 +724,38 @@ def supervise(config_path: Path, max_cycles: int) -> int:
             print(json.dumps({
                 "status": ledger["status"],
                 "pending_tasks": [item.get("id") for item in pending],
+                "state": str(ledger_path),
+            }, ensure_ascii=False))
+            return 2
+        if state.get("status") == "waiting-codex" and stage_id == "runtime":
+            request_path = work_dir / "devtools-inspection-request.json"
+            request = load_json(request_path, {})
+            ledger["status"] = "waiting-devtools-inspection"
+            ledger["next_action"] = {
+                "kind": "inspect-wechat-devtools",
+                "request": str(request_path),
+                "receipt": str(
+                    request.get("receipt_path")
+                    or work_dir / "devtools-runtime-receipt.json"
+                ),
+                "instruction": (
+                    "微信开发者工具已经由 runtime gate 自动打开。使用 GUI 控制清缓存重编译并进入"
+                    " locked_route；检查 IDE、WXML、WXSS、控制台和首屏，执行 required interactions，"
+                    "再用同数据同视口对比 Kuikly 原页面的 UI/交互。若有错误或未解决差异，先修目标源码，"
+                    "然后从 pre-delivery 重新监督；全部通过后写入带当前 hash 的真实回执并继续同一 config。"
+                ),
+                "resume_command": [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "supervise",
+                    "--config",
+                    str(config_path),
+                ],
+            }
+            save_json(ledger_path, ledger)
+            print(json.dumps({
+                "status": ledger["status"],
+                "request": str(request_path),
                 "state": str(ledger_path),
             }, ensure_ascii=False))
             return 2

@@ -13,7 +13,7 @@
 | 分析 / refine | `source-analysis-rules.md` §1–2、§15–17 | 按 collector 发现的能力读 §3–14 |
 | 映射 / Gate B | `mapping-rules.md` §1、§15；`generation-gates.md` Gate B；`interaction-parity.md` | 按能力分类读取 mapping §2–14；需要路由时读 `page-route-map.json` |
 | 实现 | pitfalls 的“基础必读”路线；当前 mapping/interaction/UI outline | 按能力和错误签名读取 pitfalls 专题，不读无关条目 |
-| 验证 / Gate C | `delivery-validation.md` §校验顺序、Build 与运行证据、三步校验；`generation-gates.md` Gate C | 只有评分/报告时读 `conversion-audit.md` |
+| 验证 / Gate C | `delivery-validation.md` §校验顺序、Build 与运行证据、三步校验；`generation-gates.md` Gate C；`devtools-inspection-request.json` | 只有评分/报告时读 `conversion-audit.md`；GUI 可用时读取 `computer-use` Skill 并操作已打开的微信开发者工具 |
 | 恢复 / 自愈 | `pipeline-config.md` §状态与恢复、§自修复 | 按诊断关键词读取 pitfalls 对应条目 |
 
 `source-context.md`、`source-analysis.*`、dependency graph、mapping 和目标源码属于当前任务
@@ -78,4 +78,6 @@ UI 任务无论简单或复杂都必须读取 §7.4 全局视觉三硬规则；�
 - 写代码前必须读取 pitfalls 基础路线及当前能力专题；不再要求全文读取无关问题。
 - 宣称完成前必须执行 `delivery-validation.md` 定义的校验和 Gate C；文档按需读取不能替代
   `parity_three_step_check.py --strict`、严格 audit 或终态断言。
+- 完整转换的 runtime 不得停在 `pending-runtime`：必须消费 `devtools-inspection-request.json`，
+  使用 GUI 控制检查 IDE/WXML/WXSS/console、首屏和源/目标 UI/交互，生成当前 hash 回执后重检。
 - 多任务拆解只按 `task-orchestration.md`，目标业务代码保持单写者。

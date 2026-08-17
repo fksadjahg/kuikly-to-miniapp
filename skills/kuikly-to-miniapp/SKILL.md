@@ -81,6 +81,10 @@ python3 scripts/conversion_supervisor.py supervise \
 
 直到 `assert_terminal_delivery.py` 接受 `complete`，或报告记录无法从源码和工程内消除的
 真实外部 blocker。确定性 generator 覆盖不足不是终止理由，应进入 implementation queue。
+完整转换的 runtime 阶段会自动打开微信开发者工具；`waiting-devtools-inspection` 表示工具已打开、
+正在等待 Codex 通过 GUI 完成真实检查，不是可交付状态。
+终态断言会重新计算所有阶段 fingerprint、输出和 Build/DevTools 回执新鲜度；旧 `complete` 状态
+不能覆盖后续源码、产物或回执变化，监督器必须自动重跑失效阶段。
 
 ## 阶段责任
 
@@ -171,20 +175,26 @@ Gate B 通过后才运行 `generate_taro_from_ir.py` 或由 Codex 实现 queue�
 4. 用 `targeted_taro_build.py` 隔离构建转换目标及其真实依赖闭包。
 5. 校验编译 JS/JSON/WXML/WXSS、递归组件图、父子样式作用域和 source-target 硬合同；Taro
    输出“请先把 this.props 解构出来”的 renderBuild* 警告即失败，不得因进程退出码为 0 放行。
-6. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity。
-7. 执行 Gate C 与严格审计。
+6. `devtools_runtime_gate.py` 强制打开隔离产物对应的微信开发者工具工程，清缓存重编译并进入
+   锁定路由；Codex 必须通过 GUI 检查 IDE 编译、WXML、WXSS、控制台和首屏，执行 required
+   interaction，并保存 IDE/首屏/源页/目标页截图及差异回执。
+7. 在同数据、同视口下对照 Kuikly 原页面，逐项比较 UI 和交互。错误或未解决差异非空时修复
+   目标源码，重新执行 pre-delivery → build → runtime；禁止在旧编译产物上补写通过回执。
+8. 校验交互场景、组件覆盖、required/supporting 差集和三步 parity，再执行 Gate C 与严格审计。
 
 每个确定性 validator 把命令、输入路径/哈希、输出哈希、退出码和耗时写入工作区
 `validation-evidence/`。Gate C 只复用命令实现、输入和输出均未变化的成功证据；失败证据、
 缺失产物和会原地更新 mapping 的 parity 检查不得复用。流水线分别记录 `analysis`、
 `target`、`artifacts` 输入组，只有实际失效的阶段重跑。
 Gate C 另生成紧凑 `validation-manifest.json` 作为首读索引；详细 stdout/stderr 与逐路径 hash
-仍留在 `validation-evidence/`。resolved interaction contract 集为空时 runtime runner 标记
-`not-applicable`，但 UI/interaction/component 三步 parity 不得省略。
+仍留在 `validation-evidence/`。无论 resolved interaction contract 集是否为空，runtime 回执都
+必须包含 `__first_screen__`，断言锁定路由、根节点可见、`console_errors=[]`，并绑定 Kuikly 入口、
+当前目标源码与隔离编译产物 hash；任一修改都会使旧回执过期。没有业务交互时只免除业务 case，不能免除
+DevTools 编译、首屏、源/目标 UI 对比或 interaction parity 维度。
 
-DevTools/真机不可用时，静态 UI 矩阵仍必须通过，interaction 保持
-`pending-runtime`，Gate C 标记 `static-only`；不得伪造 runtime pass 或未经固定样本测量的
-准确率。Build 绿色不等于语义或视觉等价。
+完整转换中 DevTools/GUI 控制、源页面或同数据基准截图不可用时，必须形成真实外部 blocker，
+不得再用 `--runtime-unavailable` 把静态结果升级为 `complete`。该参数只允许显式 partial/audit
+任务保留 `static-only` 证据。Build 绿色不等于 IDE 可编译、首屏可见或语义/视觉等价。
 
 锚定浮层（PopOver/Tooltip/Menu/Dropdown）另有硬门禁：必须覆盖 `Top/Bottom/Left/Right`、
 近屏幕边缘、内容首次测量和滚动/原生导航栏坐标系；`boundingClientRect` 的 `left/top` 不得按
@@ -224,6 +234,8 @@ canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件�
 - AST/UI tree、visual/copy/asset inventory 或 required/supporting mapping 覆盖不完整；
 - preserve 组件、owner/visual contract、交互链或 UI outline 仍为空壳/未审阅；
 - Gate A/B/C、严格 audit、build evidence 或终态断言失败；
+- 微信开发者工具未自动打开，或缺少绑定当前 hash 的 `devtools-runtime-receipt.json`；
+- IDE/WXML/WXSS/控制台错误非空，首屏不可见，源/目标截图缺失，或 UI/交互仍有未解决差异；
 - 目标产物/路由/递归组件图为空，loading/error settle 或白屏风险未解决；
 - UI 节点/属性/条件/文案/资产无双向证据，或目标出现无来源可见内容；
 - 任一转换页面、组件、Demo 或其本次新增依赖含 `rpx`、非大写 `px/Px/pX` token 或非 `PX` 长度字面量；
@@ -236,7 +248,8 @@ canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件�
 
 主入口脚本为 `create_pipeline_config.py`、`prepare_conversion.py`、
 `conversion_supervisor.py`、`run_conversion_pipeline.py` 和
-`finalize_conversion_report.py`；其余脚本由阶段配置调用，不在这里重复维护完整索引。
+`finalize_conversion_report.py`；DevTools 运行硬门禁由 `devtools_runtime_gate.py` 执行，其余脚本
+由阶段配置调用，不在这里重复维护完整索引。
 
 改变行为、路径、reference、脚本、产物或完成标准时同步
 `/Users/tangli/Desktop/wgcode/.codex/README.md`。修改 Collector、Analyzer、mapping 或门禁时，

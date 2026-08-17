@@ -59,9 +59,10 @@ authenticated-h5 增加对应阅读/合同切片，不改变八阶段，也不�
 ## 终止与成功
 
 简单任务之所以快，是因为所有能力已闭合且没有提升信号，而不是因为走了低标准流程。复杂任务
-在出现证据时逐项扩展。最终成功仍只由 Gate A/B/C、目标隔离构建、runtime/static-only 声明、
-严格 audit 和终态断言共同决定。
+在出现证据时逐项扩展。最终成功仍只由 Gate A/B/C、目标隔离构建、当前 DevTools runtime 回执、
+严格 audit 和终态断言共同决定；`static-only` 只能用于显式 partial/audit。
 
 Gate 优化只改变重复工作的执行方式：`gate-ab` 内部复用新鲜 checkpoint，Gate B 只派发
-`unresolved-decisions.json`，Gate C 先读 `validation-manifest.json`。没有交互合同可跳过 runtime
-执行器并记录 `not-applicable`，但不得跳过 Gate A/B/C 或 UI/交互/组件 strict parity。
+`unresolved-decisions.json`，Gate C 先读 `validation-manifest.json`。没有业务交互合同时只免除
+业务 case，仍必须运行 DevTools、`__first_screen__` 和源/目标 UI 对比；不得跳过 Gate A/B/C 或
+UI/交互/组件 strict parity。

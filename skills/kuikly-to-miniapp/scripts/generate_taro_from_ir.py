@@ -242,11 +242,12 @@ def main() -> None:
     )
     if args.register_route:
         miniapp_root = Path(plan["target"]["miniapp_root"])
+        page_path = plan["target"].get("page_path") or f"pages/{plan['target']['slug']}/index"
         subprocess.run([
             sys.executable, str(Path(__file__).resolve().parent / "register_route.py"),
             "--app-file", str(miniapp_root / "src" / "app.jsx"),
             "--package-root", plan["target"]["package_root"],
-            "--page-path", f"pages/{plan['target']['slug']}/index",
+            "--page-path", page_path,
         ], check=True)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
 

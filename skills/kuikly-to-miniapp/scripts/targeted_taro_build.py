@@ -152,6 +152,27 @@ def prepare_project(project: Path, miniapp_root: Path, entry: Path, kind: str) -
     return relative_entry
 
 
+def normalize_devtools_project_config(output_root: Path) -> None:
+    """Make the isolated compiled root directly openable without production AppID access."""
+    config_path = output_root / "project.config.json"
+    if config_path.is_file():
+        try:
+            document = json.loads(config_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            document = {}
+    else:
+        document = {}
+    document["appid"] = "touristappid"
+    document["miniprogramRoot"] = "./"
+    document["srcMiniprogramRoot"] = "./"
+    settings = document.setdefault("setting", {})
+    settings["urlCheck"] = False
+    config_path.write_text(
+        json.dumps(document, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
 def expected_artifact(output_root: Path, relative_entry: Path) -> Path:
     return output_root / relative_entry.with_suffix("")
 
@@ -437,6 +458,7 @@ def main() -> None:
             shutil.rmtree(output_root)
         output_root.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(generated, output_root)
+        normalize_devtools_project_config(output_root)
 
     artifact_base = expected_artifact(output_root, relative_entry)
     graph_checks, missing = verify_component_graph(output_root, artifact_base)
