@@ -13,7 +13,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
-MINIAPP_ROOT = ROOT.parents[2] / "miniapp" / "wsxc_miniapp_taro"
 FIXTURE = ROOT / "tests" / "fixtures" / "component-boundary"
 GOLDEN = json.loads(
     (ROOT / "tests" / "golden" / "component-boundary-summary.json").read_text()
@@ -21,6 +20,18 @@ GOLDEN = json.loads(
 
 
 class ConversionPipelineTest(unittest.TestCase):
+    def test_skill_contains_no_checkout_specific_project_roots(self):
+        banned = ("/Users/" + "tangli", "Desktop/" + "wgcode", "wsxc_" + "miniapp_taro")
+        documents = [ROOT.parents[1] / "README.md"]
+        documents.extend(
+            path for path in ROOT.rglob("*")
+            if path.is_file() and path.suffix in {".md", ".py", ".yaml", ".json", ".sh"}
+        )
+        for path in documents:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for value in banned:
+                self.assertNotIn(value, text, f"checkout-specific path in {path}")
+
     def load_script_module(self, name):
         sys.path.insert(0, str(SCRIPTS))
         try:
@@ -762,6 +773,7 @@ export default class SamplePage {
             source = kuikly_root / "SamplePage.kt"
             source.write_text(FIXTURE.joinpath("SamplePage.kt").read_text(), encoding="utf-8")
             app_file = miniapp_root / "src" / "app.jsx"
+            (miniapp_root / "package.json").write_text("{}\n", encoding="utf-8")
             app_file.write_text(
                 """export default {
   subPackages: [{
@@ -854,7 +866,7 @@ export default class SamplePage {
                 "--component-coverage", temp / "coverage.json",
                 "--ui-matrix", temp / "ui-matrix.json",
                 "--interaction-contracts", temp / "interactions.json",
-                "--miniapp-root", MINIAPP_ROOT,
+                "--miniapp-root", temp,
                 "--build-evidence", temp / "build-evidence.json",
                 "--target", temp,
                 "--compiled-target", temp,
@@ -1221,10 +1233,17 @@ export default class SamplePage {
         config = json.loads(module.app_config(
             Path("package-demo/pages/button/index.jsx"), "page"
         ))
-        self.assertEqual(config["pages"], ["__kuikly_target__/index"])
+        self.assertEqual(config["pages"], ["kuikly-target/index"])
         self.assertEqual(config["subPackages"], [{
             "root": "package-demo", "pages": ["pages/button/index"],
         }])
+
+        root_page = json.loads(module.app_config(
+            Path("kuikly-basic-page/friends/workbench/index.jsx"), "page"
+        ))
+        self.assertEqual(root_page["pages"], [
+            "kuikly-basic-page/friends/workbench/index",
+        ])
 
     def test_target_build_copies_target_root_instead_of_symlinking_source(self):
         spec = importlib.util.spec_from_file_location(
@@ -1467,10 +1486,22 @@ export default class SamplePage {
     def test_gate_c_runtime_unavailable_reports_static_only(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-static-gate-c-") as temp_value:
             temp = Path(temp_value)
-            target = temp / "target"
+            miniapp = temp / "miniapp"
+            target = miniapp / "src" / "package-a" / "pages" / "sample"
             compiled = temp / "compiled"
-            target.mkdir()
+            target.mkdir(parents=True)
             compiled.mkdir()
+            (miniapp / "package.json").write_text("{}\n", encoding="utf-8")
+            (miniapp / "config").mkdir()
+            (miniapp / "config" / "index.js").write_text(
+                "module.exports = { designWidth: 750 }\n", encoding="utf-8"
+            )
+            parser_stub = miniapp / "node_modules" / "@babel" / "parser"
+            parser_stub.mkdir(parents=True)
+            (parser_stub / "index.js").write_text(
+                "exports.parse = () => ({ program: { body: [] } })\n",
+                encoding="utf-8",
+            )
             (target / "index.jsx").write_text(
                 """// Kuikly 来源：测试页面
 import Taro from '@tarojs/taro'
@@ -1578,7 +1609,7 @@ export default function SamplePage() {
                 "--component-coverage", temp / "coverage.json",
                 "--ui-matrix", temp / "matrix.json",
                 "--interaction-contracts", temp / "interactions.json",
-                "--miniapp-root", MINIAPP_ROOT,
+                "--miniapp-root", miniapp,
                 "--build-evidence", temp / "build-evidence.json",
                 "--target", target,
                 "--compiled-target", compiled,
@@ -1832,7 +1863,7 @@ print(json.dumps([{
             "generate_miniapp_page.py",
             "--source", "source.kt",
             "--analysis", "analysis.json",
-            "--miniapp-root", MINIAPP_ROOT,
+            "--miniapp-root", ROOT,
             "--skip-generation-gates",
         )
         self.assertNotEqual(result.returncode, 0)
@@ -2407,6 +2438,51 @@ print(json.dumps([{
                     for item in analysis["entry_reachable_source_files"]
                 }
                 self.assertIn("Foreign.kt", reachable, class_name)
+
+    def test_collector_qualified_uppercase_members_do_not_create_unresolved_symbols(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-qualified-members-") as temp_value:
+            temp = Path(temp_value)
+            config = temp / "config"
+            entries = temp / "entries"
+            config.mkdir()
+            entries.mkdir()
+            (config / "Owners.kt").write_text(
+                "package config\n"
+                "object PageConfig { object InventoryManage { const val HOME_PAGE = \"inventory\" } }\n"
+                "object wg { enum class TransitionAnimation { DEFAULT } }\n"
+                "object IconUnicodeManager { const val WegoKeyboardN9_Medium = \"font\" }\n",
+                encoding="utf-8",
+            )
+            source = entries / "EntryView.kt"
+            source.write_text(
+                "package entries\n"
+                "import com.tencent.kuikly.core.base.ComposeView\n"
+                "import config.PageConfig\n"
+                "import config.wg\n"
+                "import config.IconUnicodeManager\n"
+                "class EntryView : ComposeView<EntryAttr, EntryEvent>() {\n"
+                "  fun body() {\n"
+                "    println(PageConfig.InventoryManage.HOME_PAGE)\n"
+                "    println(wg.TransitionAnimation.DEFAULT)\n"
+                "    println(IconUnicodeManager.WegoKeyboardN9_Medium)\n"
+                "  }\n"
+                "}\nclass EntryAttr\nclass EntryEvent\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", source,
+                "--project-root", temp,
+                "--output", output,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(analysis["coverage"]["unresolved_project_symbols"], [])
+            reachable = {
+                Path(item["path"]).name
+                for item in analysis["entry_reachable_source_files"]
+            }
+            self.assertIn("Owners.kt", reachable)
 
     def test_page_and_component_collector_defaults_are_isolated(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-collector-defaults-") as temp_value:
@@ -4120,6 +4196,7 @@ class DemoPage {
                 "const subPackages = [{ root: 'package-a', pages: [] }]\n",
                 encoding="utf-8",
             )
+            (miniapp / "package.json").write_text("{}\n", encoding="utf-8")
             source = temp / "ActionSheet.kt"
             source.write_text(
                 "class ActionSheet : ComposeView<ActionSheetAttr, ActionSheetEvent>()\n",
@@ -4154,12 +4231,14 @@ class DemoPage {
             self.assertTrue(any(item.endswith("validation-manifest.json") for item in gate_c["outputs"]))
 
             default_work = temp / "component-work"
+            default_target = package / "components" / "action-sheet"
             self.run_script(
                 "create_pipeline_config.py", source,
                 "--miniapp-root", miniapp,
                 "--kuikly-root", temp,
                 "--package-root", "package-a",
                 "--slug", "action-sheet",
+                "--target", default_target,
                 "--work-dir", default_work,
             )
             default_meta = json.loads((default_work / "pipeline-meta.json").read_text())
@@ -4176,6 +4255,7 @@ class DemoPage {
                 "const subPackages = [{ root: 'package-a', pages: ['friends/index'] }]\n",
                 encoding="utf-8",
             )
+            (miniapp / "package.json").write_text("{}\n", encoding="utf-8")
             source = temp / "FriendsPage.kt"
             source.write_text("@Page(\"friends\")\nclass FriendsPage\n", encoding="utf-8")
             target = package / "friends"
@@ -4196,6 +4276,46 @@ class DemoPage {
             self.assertEqual(config["target_lock"]["page_path"], "friends/index")
             self.assertEqual(config["target_lock"]["route"], "package-a/friends/index")
             self.assertTrue(config["target_lock"]["compiled_dir"].endswith("package-a/friends"))
+
+    def test_pipeline_infers_roots_and_package_from_required_absolute_paths(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-portable-roots-") as temp_value:
+            temp = Path(temp_value)
+            kuikly = temp / "checkout-a"
+            source = kuikly / "feature" / "ExamplePage.kt"
+            source.parent.mkdir(parents=True)
+            source.write_text('@Page("example")\nclass ExamplePage\n', encoding="utf-8")
+            (kuikly / "settings.gradle.kts").write_text("rootProject.name = \"sample\"\n", encoding="utf-8")
+            (kuikly / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+
+            miniapp = temp / "checkout-b"
+            target = miniapp / "src" / "package-example" / "pages" / "example"
+            target.parent.mkdir(parents=True)
+            (miniapp / "package.json").write_text("{}\n", encoding="utf-8")
+            (miniapp / "src" / "app.jsx").write_text(
+                "const subPackages = [{ root: 'package-example', pages: [] }]\n",
+                encoding="utf-8",
+            )
+            work = temp / "work"
+
+            result = self.run_script_raw(
+                "create_pipeline_config.py", source,
+                "--target", target,
+                "--work-dir", work,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            meta = json.loads((work / "pipeline-meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["kuikly_root"], str(kuikly.resolve()))
+            self.assertEqual(meta["miniapp_root"], str(miniapp.resolve()))
+            self.assertEqual(meta["package_root"], "package-example")
+            self.assertEqual(meta["target"], str(target.resolve()))
+
+    def test_pipeline_rejects_relative_source_or_target_paths(self):
+        result = self.run_script_raw(
+            "create_pipeline_config.py", "relative/ExamplePage.kt",
+            "--target", "relative/miniapp/src/package-a/pages/example",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("must be an absolute path", result.stderr)
 
     def test_gate_checkpoint_reuses_only_fresh_success(self):
         sys.path.insert(0, str(SCRIPTS))

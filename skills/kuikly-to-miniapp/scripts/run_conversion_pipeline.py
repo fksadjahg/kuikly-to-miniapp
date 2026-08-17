@@ -25,6 +25,8 @@ STAGE_ORDER = (
     "finalize",
 )
 HASH_IGNORED_NAMES = {"conversion-report.md"}
+HASH_IGNORED_DIR_NAMES = {"__pycache__", ".pytest_cache"}
+HASH_IGNORED_SUFFIXES = {".pyc", ".pyo"}
 
 
 def read_json(path: Path) -> dict:
@@ -55,7 +57,10 @@ def files_for(values: list[str], cwd: Path) -> list[Path]:
             files.extend(
                 item
                 for item in path.rglob("*")
-                if item.is_file() and item.name not in HASH_IGNORED_NAMES
+                if item.is_file()
+                and item.name not in HASH_IGNORED_NAMES
+                and item.suffix not in HASH_IGNORED_SUFFIXES
+                and not HASH_IGNORED_DIR_NAMES.intersection(item.parts)
             )
     return sorted(set(files))
 

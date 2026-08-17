@@ -1,6 +1,6 @@
 # Miniapp Taro 2 Framework Model
 
-本文说明 `/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro` 的实际运行模型、工程约定和可复用能力。它与 `references/kuikly/kuikly-framework.md` 分别描述映射两端；`references/mapping/mapping-rules.md` 只在理解两端语义后使用。
+本文说明由用户目标绝对路径推断出的 `<miniapp-root>` 的实际运行模型、工程约定和可复用能力。它与 `references/kuikly/kuikly-framework.md` 分别描述映射两端；`references/mapping/mapping-rules.md` 只在理解两端语义后使用。
 
 资料来源：
 
@@ -15,7 +15,7 @@
 
 以下快速索引用于目标选择和实现，不替代后续各章节的完整运行语义：
 
-- 工程根目录固定为 `/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro`；先检查 `package.json`、`config/index.js`、`src/app.jsx` 和目标分包。
+- 工程根目录是目标祖先中最近同时含 `package.json` 和 `src/app.jsx` 的目录；先检查 `config/index.js`、`src/app.jsx` 和目标分包。
 - 页面优先沿用项目的 `Taro.Component`、MobX 4、`src/service/api.js`、路由 helper 和现有业务组件，不生成平行基础设施。
 - 生命周期只在所有权明确时转发给页面 Store；共享状态继续使用既有全局 Store；每个 `render*` 必须解构所需 state/props/Store 字段，禁止把整个 Store 绑定进 JSX。
 - `ComposeAttr` 映射为 props，`ComposeEvent` 映射为 callbacks；组件自有 observable state 保持组件本地，除非源所有者确为页面 ViewModel。

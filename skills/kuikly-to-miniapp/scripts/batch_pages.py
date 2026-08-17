@@ -130,6 +130,10 @@ def sync(args):
     app_file = miniapp_root / "src" / "app.jsx"
     for page in pages:
         page_package_root = page.get("package_root") or package_root
+        target_dir = (
+            miniapp_root / "src" / page_package_root
+            / "pages" / page["suggested_slug"]
+        )
         with TemporaryDirectory(prefix="kuikly-sync-page-") as temp_value:
             work_dir = Path(temp_value)
             run([
@@ -139,6 +143,7 @@ def sync(args):
                 "--miniapp-root", str(miniapp_root),
                 "--package-root", page_package_root,
                 "--slug", page["suggested_slug"],
+                "--target", str(target_dir),
                 "--work-dir", str(work_dir),
             ])
             command = [
@@ -154,10 +159,6 @@ def sync(args):
             if args.force:
                 command.append("--force")
             run(command)
-            target_dir = (
-                miniapp_root / "src" / page_package_root
-                / "pages" / page["suggested_slug"]
-            )
             report_path = target_dir / "conversion-report.md"
             report_result = subprocess.run([
                 sys.executable, str(script_dir / "finalize_conversion_report.py"),

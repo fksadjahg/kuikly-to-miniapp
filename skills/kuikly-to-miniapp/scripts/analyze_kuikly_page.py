@@ -680,6 +680,11 @@ def heritage_types(text):
     return names
 
 
+def has_bare_symbol_reference(text, token):
+    """Return whether token is referenced independently, not as Owner.Token."""
+    return re.search(rf"(?<![.\w]){re.escape(token)}\b", text) is not None
+
+
 def resolve_named_symbol(
     path,
     token,
@@ -887,6 +892,10 @@ def resolve_file_dependencies(path, metadata, by_fqn, by_simple, by_toplevel_cal
     for token in set(re.findall(r"\b[A-Z][A-Za-z0-9_]+\b", body)):
         # Explicit import is authoritative; skip reclassification as ambiguous.
         if token in explicitly_imported or token in GENERIC_PROJECT_SYMBOLS:
+            continue
+        # Owner.NestedType and Owner.Member are covered by resolving Owner. A
+        # PascalCase selector is not an independently importable bare symbol.
+        if not has_bare_symbol_reference(body, token):
             continue
         resolve_named_symbol(
             path, token, body, metadata, by_simple,

@@ -1,4 +1,4 @@
 interface:
   display_name: "Kuikly To Miniapp"
-  short_description: "Convert Kuikly to Taro with supervised repair"
-  default_prompt: "Use $kuikly-to-miniapp to convert this Kuikly page or component through the full eight-stage pipeline, automatically open WeChat DevTools, clear all IDE/WXML/WXSS/console errors, verify a visible first screen, and iteratively repair UI and interaction differences against the Kuikly source before strict delivery."
+  short_description: "Convert Kuikly to Taro from two absolute paths"
+  default_prompt: "使用 $kuikly-to-miniapp 完成页面（组件）转换；请提供 Kuikly 源文件绝对路径和 Taro 目标页面（组件）绝对路径，并执行完整受监督流水线。"

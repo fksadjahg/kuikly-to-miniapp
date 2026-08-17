@@ -286,7 +286,7 @@ Kuikly 的 `IconUnicodeManager.getIcon(key)`、直接 `"\\uXXXX"` 和经 Attr/Be
 #### 事实源
 
 - Kuikly：`kuikly_h5/kuikly_shared/kuikly_core/src/commonMain/kotlin/com/truedian/wg/core/components/managers/IconUnicodeManager.kt`
-- 小程序：`miniapp/wsxc_miniapp_taro/src/assets/styles/iconfont.scss`
+- 小程序：`<miniapp-root>/src/assets/styles/iconfont.scss`
 - 两端字体族均为 `wego-iconfont-s`，但字体文件版本和 class 命名仍可能变化。每次转换必须读取当前文件重新核对，不能在业务组件内维护局部硬编码表。
 
 #### 当前全量比对结论

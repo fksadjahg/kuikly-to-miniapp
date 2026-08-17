@@ -1,6 +1,6 @@
 ---
 name: kuikly-to-miniapp
-description: Convert a specified Kuikly Kotlin page or ComposeView under /Users/tangli/Desktop/wgcode/kuikly into a business-equivalent Taro 2 miniapp page or component under /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro, including dependency analysis, complete mapping classification, state and UI migration, platform-capability adaptation, route registration, conversion reporting, and validation. Use when a user asks to migrate, sync, regenerate, map, audit, or compare a Kuikly page/component with its Taro miniapp counterpart.
+description: Convert a user-specified Kuikly Kotlin page or ComposeView into a user-specified business-equivalent Taro 2 miniapp page or component through the supervised eight-stage pipeline. Infer both project roots and the miniapp subpackage from the required absolute source and target paths, then perform dependency analysis, complete mapping classification, state and UI migration, platform-capability adaptation, route registration, conversion reporting, and validation. Use whenever a user asks to migrate, sync, regenerate, map, audit, compare, or troubleshoot a Kuikly page/component and its Taro miniapp counterpart; do not use an ad-hoc direct conversion path.
 ---
 
 # Kuikly To Miniapp
@@ -10,16 +10,46 @@ description: Convert a specified Kuikly Kotlin page or ComposeView under /Users/
 
 ## 输入与事实源
 
-最小输入只有 Kotlin 绝对路径。可选输入为 `create|compare|sync|audit`、目标路径、分包、
-slug、共享组件修改权限和验证深度；不要要求用户编写 JSON、IR 或 mapping。
+必须同时取得两个绝对路径，不能用预设用户目录或仅凭源码名称猜测目标：
 
-- Kuikly 根：`/Users/tangli/Desktop/wgcode/kuikly`
-- Miniapp 根：`/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro`
+```text
+$kuikly-to-miniapp 完成页面（组件）转换。
+Kuikly 源文件：
+/绝对路径/kuikly/.../ExamplePage.kt
+Taro 目标页面（组件）：
+/绝对路径/miniapp/src/package-xxx/pages/example
+```
+
+从源码祖先中就近识别含 `settings.gradle(.kts) + gradlew` 的 Kuikly 根（否则回退最近
+`.git`）；从目标祖先中就近识别含 `package.json + src/app.jsx` 的 Taro 根；目标相对
+`<miniapp-root>/src` 的第一段就是分包。`--kuikly-root`、`--miniapp-root` 和
+`--package-root` 只用于显式覆盖或校验异常工程布局，不得带个人路径默认值。
+可选输入为 `create|compare|sync|audit`、slug、共享组件修改权限和验证深度；不要要求用户编写
+JSON、IR 或 mapping。
+
 - 工作区：`/tmp/kuikly-to-miniapp/<task-slug>`
 
 Kuikly 源码是业务事实源。保持参数、状态、请求、交互顺序、文案、资产、组件边界、
 布局和平台副作用等价；无法等价的差异必须分类、说明影响并留下证据。禁止猜测 API、
 路由、桥接结果、复用合同或产品行为。
+
+## 强制执行链
+
+调用本 Skill 后必须由同一主线程持续监督，不得只运行生成脚本或把 `waiting-codex` 当成结果：
+
+1. 完整读取本文件和 `references/workflow/staged-reading.md`，只从
+   `create_pipeline_config.py <absolute-source.kt> --target <absolute-target-dir> --run`
+   建立完整转换。
+2. 流水线在 Gate B、implementation 和 validation 前会生成
+   `skill-context/<phase>-request.json` 并进入 `waiting-skill-context`。逐项读取其中
+   `required_reads` 指定的文件/章节和任务事实；禁止未读即确认。
+3. 读完后原样执行 request 的 `ack_command`。回执绑定所有文件内容 hash；任一知识库、脚本或
+   任务事实变化都会使回执及后续阶段证据失效。
+4. 使用同一 `pipeline-config.json` 恢复 supervisor，继续消费 planning task、
+   implementation queue、repair 和 DevTools inspection，直到终态断言通过或形成真实外部 blocker。
+
+`skill-context` 是流程硬门禁，不是建议。缺失/过期回执时不得直接编辑目标代码、手写通过状态、
+绕过 supervisor，或用旧 `/tmp/kuikly-to-miniapp/<slug>/` 证据宣称完成。
 
 ## 渐进式阅读
 
@@ -58,12 +88,13 @@ Kuikly 源码是业务事实源。保持参数、状态、请求、交互顺序�
 完整转换优先执行：
 
 ```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/create_pipeline_config.py \
-  <absolute-source.kt> --run
+python3 <skill-root>/scripts/create_pipeline_config.py \
+  <absolute-source.kt> --target <absolute-target-dir> --run
 ```
 
-脚本推断唯一已注册分包、锁定目标并由 `conversion_supervisor.py` 驱动固定八阶段。
-用户给出目标时追加 `--target`；无法唯一推断时再传 `--package-root` / `--slug`。
+脚本从两个输入路径反推工程根和已注册分包、锁定目标，并由 `conversion_supervisor.py` 驱动固定
+八阶段。异常布局无法自动识别时，才显式传 `--kuikly-root` / `--miniapp-root`；
+`--package-root` 只能与目标路径推断出的分包一致，`--slug` 只覆盖任务标识。
 
 流水线暂停后继续处理，不把内部状态直接交还用户：
 
@@ -246,12 +277,13 @@ canonical JSON。基础组件被判为 L3/L4、worker 输入超限或整文件�
 
 ## 维护
 
-主入口脚本为 `create_pipeline_config.py`、`prepare_conversion.py`、
+主入口脚本为 `create_pipeline_config.py`、`project_roots.py`、`prepare_conversion.py`、
 `conversion_supervisor.py`、`run_conversion_pipeline.py` 和
 `finalize_conversion_report.py`；DevTools 运行硬门禁由 `devtools_runtime_gate.py` 执行，其余脚本
 由阶段配置调用，不在这里重复维护完整索引。
 
-改变行为、路径、reference、脚本、产物或完成标准时同步
-`/Users/tangli/Desktop/wgcode/.codex/README.md`。修改 Collector、Analyzer、mapping 或门禁时，
-按 `source-collection-rules.md` 的 page/component、正向解析和负向排除矩阵运行回归；不得只修
-当前样例而破坏合法 Kotlin 解析路径。
+改变行为、路径、reference、脚本、产物或完成标准时同步 Skill 所在 `.codex` 仓库根的
+`README.md`。修改 Collector、Analyzer、mapping 或门禁时，
+按 `source-collection-rules.md` 的 page/component、正向解析和负向排除矩阵运行回归，并使用
+`python3 -m unittest discover -s tests -p 'test_*.py'` 覆盖知识回执；不得只修当前样例而破坏合法
+Kotlin 解析路径。

@@ -4,6 +4,9 @@
 仍在各 canonical reference。先用 `rg -n '^## |^### '` 查看标题，再读取本阶段列出的章节；
 不要一次加载全部 reference。
 
+流水线生成的 `skill-context/<phase>-request.json` 是本表在当前源码能力上的可执行投影。
+必须逐项读取其 `required_reads` 后执行 `ack_command`；回执缺失或内容 hash 变化时，对应阶段阻断。
+
 ## 阶段路由
 
 | 阶段 | 必读 | 按需读取 |

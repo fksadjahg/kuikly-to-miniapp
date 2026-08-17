@@ -704,6 +704,64 @@ def supervise(config_path: Path, max_cycles: int) -> int:
             continue
         stage_id = state.get("resume_from")
         stage = (state.get("stages") or {}).get(stage_id or "", {})
+        context_phase = {
+            "gate-ab": "gate-ab",
+            "implementation": "implementation",
+            "pre-delivery": "validation",
+        }.get(stage_id or "")
+        context_request_path = (
+            work_dir / "skill-context" / f"{context_phase}-request.json"
+            if context_phase else None
+        )
+        if (
+            state.get("status") == "waiting-codex"
+            and context_request_path
+            and context_request_path.is_file()
+        ):
+            context_request = load_json(context_request_path, {})
+            context_receipt_path = Path(str(
+                context_request.get("receipt_path")
+                or work_dir / "skill-context" / f"{context_phase}-receipt.json"
+            ))
+            context_receipt = load_json(context_receipt_path, {})
+            context_ready = (
+                not context_request.get("missing_required_references")
+                and context_receipt.get("request_sha256")
+                == context_request.get("request_sha256")
+                and context_receipt.get("confirmation")
+                == "I-read-every-required-entry"
+                and context_receipt.get("required_reads")
+                == context_request.get("required_reads")
+            )
+            if not context_ready:
+                ledger["status"] = "waiting-skill-context"
+                ledger["next_action"] = {
+                    "kind": "read-and-acknowledge-skill-context",
+                    "phase": context_phase,
+                    "request": str(context_request_path),
+                    "receipt": str(context_receipt_path),
+                    "required_reads": context_request.get("required_reads") or [],
+                    "instruction": (
+                        "逐项读取 request.required_reads 指定的 Skill reference 章节和任务事实；"
+                        "不得直接生成或自动确认。全部读完后执行 ack_command，再用同一 config 恢复监督。"
+                    ),
+                    "ack_command": context_request.get("ack_command") or [],
+                    "resume_command": [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "supervise",
+                        "--config",
+                        str(config_path),
+                    ],
+                }
+                save_json(ledger_path, ledger)
+                print(json.dumps({
+                    "status": ledger["status"],
+                    "phase": context_phase,
+                    "request": str(context_request_path),
+                    "state": str(ledger_path),
+                }, ensure_ascii=False))
+                return 2
         if state.get("status") == "waiting-codex" and stage_id == "gate-ab":
             graph = load_json(work_dir / "task-graph.json", {})
             pending = [

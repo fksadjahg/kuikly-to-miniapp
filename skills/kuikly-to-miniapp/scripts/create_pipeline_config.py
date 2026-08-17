@@ -11,11 +11,16 @@ import sys
 from pathlib import Path
 
 from internal.validation_cache import run_validator
+from project_roots import (
+    absolute_path,
+    package_root_from_target,
+    resolve_kuikly_root,
+    resolve_miniapp_root,
+)
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-DEFAULT_MINIAPP = Path("/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro")
-DEFAULT_KUIKLY = Path("/Users/tangli/Desktop/wgcode/kuikly")
+SKILL_ROOT = SCRIPT_DIR.parent
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -41,29 +46,6 @@ def detect_source_kind(source: Path) -> str:
         return "component"
     raise SystemExit(
         "cannot determine whether source is a Kuikly page or component from its declaration"
-    )
-
-
-def infer_package(source: Path, miniapp: Path) -> str:
-    parts = [part.lower() for part in source.parts]
-    features = parts[parts.index("features") + 1] if "features" in parts and parts.index("features") + 1 < len(parts) else ""
-    candidates = []
-    app_text = (miniapp / "src" / "app.jsx").read_text(encoding="utf-8")
-    for directory in (miniapp / "src").glob("package-*"):
-        if not directory.is_dir() or f"root: '{directory.name}'" not in app_text:
-            continue
-        score = 0
-        token = directory.name.removeprefix("package-")
-        if features and (features == token or features in token or token in features):
-            score += 10
-        if (directory / "pages" / slug_for(source)).exists():
-            score += 20
-        candidates.append((score, directory.name))
-    winners = sorted(candidates, reverse=True)
-    if winners and winners[0][0] > 0 and (len(winners) == 1 or winners[0][0] > winners[1][0]):
-        return winners[0][1]
-    raise SystemExit(
-        "cannot determine a unique registered subpackage from the Kotlin path; pass --package-root"
     )
 
 
@@ -130,6 +112,30 @@ def write_gate_delta(
     return output
 
 
+def require_skill_context(work: Path, phase: str) -> None:
+    """Stop the stage until current Skill knowledge has a hash-bound read receipt."""
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT_DIR / "skill_execution_context.py"),
+            "check",
+            "--work-dir",
+            str(work),
+            "--phase",
+            phase,
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.stdout:
+        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+    if result.stderr:
+        print(result.stderr, file=sys.stderr, end="" if result.stderr.endswith("\n") else "\n")
+    if result.returncode:
+        raise SystemExit(2 if result.returncode == 2 else result.returncode)
+
+
 def execute_stage(stage: str, meta_path: Path) -> None:
     meta = read_json(meta_path)
     source = meta["source"]
@@ -156,6 +162,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             prepare_args.append("--accept-contract-boundaries")
         run(*prepare_args)
     elif stage == "gate-ab":
+        require_skill_context(work, "gate-ab")
         checkpoint_dir = validation_evidence / "gate-ab"
         checkpoint_state = {}
         refine_command = [
@@ -274,6 +281,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
             }, ensure_ascii=False))
             raise SystemExit(2)
     elif stage == "implementation":
+        require_skill_context(work, "implementation")
         if meta.get("mode") == "sync":
             if not (target / "index.jsx").exists() and not (target / "index.js").exists():
                 raise SystemExit("sync target disappeared before implementation stage")
@@ -295,6 +303,7 @@ def execute_stage(stage: str, meta_path: Path) -> None:
                 generator_args.append("--register-route")
             run(*generator_args)
     elif stage == "pre-delivery":
+        require_skill_context(work, "validation")
         run(
             sys.executable, str(SCRIPT_DIR / "sync_mapping_evidence.py"),
             "--mapping", str(mapping), "--target", str(target),
@@ -443,12 +452,18 @@ def execute_repair(repair: str, meta_path: Path) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", nargs="?")
-    parser.add_argument("--target")
+    parser.add_argument("--target", help="Required absolute target page/component directory")
     parser.add_argument("--package-root")
     parser.add_argument("--slug")
     parser.add_argument("--target-kind", choices=("page", "component"))
-    parser.add_argument("--miniapp-root", default=str(DEFAULT_MINIAPP))
-    parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY))
+    parser.add_argument(
+        "--miniapp-root",
+        help="Optional absolute override; otherwise inferred from the target ancestors",
+    )
+    parser.add_argument(
+        "--kuikly-root",
+        help="Optional absolute override; otherwise inferred from the source ancestors",
+    )
     parser.add_argument("--work-dir")
     parser.add_argument("--output")
     parser.add_argument(
@@ -486,35 +501,44 @@ def main() -> None:
         return
     if not args.source:
         raise SystemExit("source Kotlin path is required")
-    source = Path(args.source).resolve()
+    if not args.target:
+        raise SystemExit("absolute Taro target path is required via --target")
+    try:
+        source = absolute_path(args.source, "Kuikly source")
+        target = absolute_path(args.target, "Taro target")
+        kuikly = resolve_kuikly_root(source, args.kuikly_root)
+        miniapp = resolve_miniapp_root(target, args.miniapp_root)
+        inferred_package_root = package_root_from_target(target, miniapp)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     if not source.is_file() or source.suffix != ".kt":
         raise SystemExit(f"source must be an existing Kotlin file: {source}")
-    miniapp = Path(args.miniapp_root).resolve()
     source_kind = detect_source_kind(source)
     page_slug = args.slug or slug_for(source)
-    package_root = args.package_root or infer_package(source, miniapp)
+    if args.package_root and args.package_root != inferred_package_root:
+        raise SystemExit(
+            f"--package-root={args.package_root} conflicts with target package "
+            f"{inferred_package_root}"
+        )
+    package_root = args.package_root or inferred_package_root
     app_text = (miniapp / "src" / "app.jsx").read_text(encoding="utf-8")
     if not (miniapp / "src" / package_root).is_dir() or f"root: '{package_root}'" not in app_text:
         raise SystemExit(f"subpackage is not registered in src/app.jsx: {package_root}")
     target_kind = args.target_kind
     package_base = (miniapp / "src" / package_root).resolve()
-    if args.target:
-        explicit_target = Path(args.target).resolve()
-        if target_kind is None:
-            if explicit_target == package_base / "pages" or (package_base / "pages") in explicit_target.parents:
-                target_kind = "page"
-            elif explicit_target == package_base / "components" or (package_base / "components") in explicit_target.parents:
-                target_kind = "component"
-            elif package_base in explicit_target.parents:
-                target_kind = "page"
-            else:
-                raise SystemExit(
-                    "cannot infer --target-kind; target must be inside the locked package root"
-                )
+    explicit_target = target
+    if target_kind is None:
+        if explicit_target == package_base / "pages" or (package_base / "pages") in explicit_target.parents:
+            target_kind = "page"
+        elif explicit_target == package_base / "components" or (package_base / "components") in explicit_target.parents:
+            target_kind = "component"
+        elif package_base in explicit_target.parents:
+            target_kind = "page"
+        else:
+            raise SystemExit(
+                "cannot infer --target-kind; target must be inside the locked package root"
+            )
     target_kind = target_kind or source_kind
-    target_parent = "pages" if target_kind == "page" else "components"
-    expected = miniapp / "src" / package_root / target_parent / page_slug
-    target = Path(args.target).resolve() if args.target else expected
     page_path = None
     if target_kind == "page":
         try:
@@ -525,8 +549,6 @@ def main() -> None:
             ) from error
         if not target_relative_to_package.parts or target_relative_to_package.parts[0] == "components":
             raise SystemExit(f"page target must not use the component root: {target}")
-        if not args.target and target != expected:
-            raise SystemExit(f"target path must equal locked page path: {expected}")
         page_path = (target_relative_to_package / "index").as_posix()
     if target_kind == "component":
         component_root = miniapp / "src" / package_root / "components"
@@ -558,7 +580,7 @@ def main() -> None:
         if target_kind == "page" else "__kuikly_target__/index"
     )
     meta = {
-        "source": str(source), "miniapp_root": str(miniapp), "kuikly_root": str(Path(args.kuikly_root).resolve()),
+        "source": str(source), "miniapp_root": str(miniapp), "kuikly_root": str(kuikly),
         "package_root": package_root, "slug": page_slug, "target": str(target),
         "source_kind": source_kind, "target_kind": target_kind,
         "page_path": page_path,
@@ -572,6 +594,13 @@ def main() -> None:
     helper = str(Path(__file__).resolve())
     stage = lambda name: [sys.executable, helper, "--execute-stage", name, "--meta", str(meta_path)]
     repair = lambda name: [sys.executable, helper, "--execute-repair", name, "--meta", str(meta_path)]
+    skill_policy_inputs = [
+        str(SKILL_ROOT / "SKILL.md"),
+        str(SKILL_ROOT / "agents" / "openai.yaml"),
+        str(SKILL_ROOT / "references"),
+        str(SKILL_ROOT / "scripts"),
+    ]
+    context_receipt = lambda phase: str(work / "skill-context" / f"{phase}-receipt.json")
     config = {
         "schema_version": 1,
         "scope": "complete",
@@ -632,28 +661,35 @@ def main() -> None:
         },
         "stages": [
             {"id": "prepare", "command": stage("prepare"),
-             "input_groups": {"analysis": [str(source)]},
+             "input_groups": {"analysis": [str(source)], "skill-policy": skill_policy_inputs},
              "outputs": [str(work / "source-analysis.json"), str(work / "component-inventory.json")]},
             {"id": "gate-ab", "command": stage("gate-ab"),
-             "input_groups": {"analysis": [
-                 str(work / "analysis.json"), str(work / "source-analysis.json"),
-                 str(work / "component-inventory.json"), str(work / "parallel"),
-                 str(work / "mapping-inventory.draft.json"),
-                 str(work / "interaction-contracts.draft.json"),
-                 str(work / "target-decisions.draft.json"), str(work / "ui-outline.json"),
-             ]},
+             "input_groups": {
+                 "analysis": [
+                     str(work / "analysis.json"), str(work / "source-analysis.json"),
+                     str(work / "component-inventory.json"), str(work / "parallel"),
+                     str(work / "mapping-inventory.draft.json"),
+                     str(work / "interaction-contracts.draft.json"),
+                     str(work / "target-decisions.draft.json"), str(work / "ui-outline.json"),
+                 ],
+                 "skill-policy": skill_policy_inputs + [context_receipt("gate-ab")],
+             },
              "outputs": [
                  str(work / "gate-a.json"), str(work / "conversion-plan.json"),
                  str(work / "gate-b.json"), str(work / "gate-ab-checkpoints.json"),
                  str(work / "unresolved-decisions.json"),
              ]},
             {"id": "implementation", "command": stage("implementation"),
-             "input_groups": {"analysis": [str(work / "conversion-plan.json")]},
+             "input_groups": {
+                 "analysis": [str(work / "conversion-plan.json")],
+                 "skill-policy": skill_policy_inputs + [context_receipt("implementation")],
+             },
              "outputs": [str(target / "index.jsx"), str(target / "index.scss")]},
             {"id": "pre-delivery", "command": stage("pre-delivery"),
              "input_groups": {
                  "analysis": [str(analysis), str(mapping), str(inventory)],
                  "target": [str(target)],
+                 "skill-policy": skill_policy_inputs + [context_receipt("validation")],
              },
              "outputs": [
                  str(work / "ui-source-target-validation.json"),
@@ -668,7 +704,10 @@ def main() -> None:
                 "--kind", target_kind, "--output-root", str(compiled_root),
                 "--manifest", str(work / "target-build-manifest.json"),
              ],
-             "input_groups": {"target": [str(target)]},
+             "input_groups": {
+                 "target": [str(target)],
+                 "skill-policy": skill_policy_inputs + [context_receipt("validation")],
+             },
              "outputs": [str(compiled), str(work / "target-build-manifest.json")],
              "hash_paths": [str(target)], "artifact_paths": [str(compiled)],
              "evidence_out": str(work / "build-evidence.json")},
@@ -682,6 +721,7 @@ def main() -> None:
                      str(work / "devtools-runtime-receipt.json"),
                      str(SCRIPT_DIR / "devtools_runtime_gate.py"),
                  ],
+                 "skill-policy": skill_policy_inputs + [context_receipt("validation")],
              },
              "outputs": [
                  str(work / "runtime-results.json"),
@@ -697,12 +737,14 @@ def main() -> None:
                      str(work / "devtools-launch-evidence.json"),
                      str(work / "devtools-runtime-receipt.json"),
                  ],
+                 "skill-policy": skill_policy_inputs + [context_receipt("validation")],
              },
              "outputs": [str(work / "gate-c.json"), str(work / "validation-manifest.json")]},
             {"id": "finalize", "command": stage("finalize"),
              "input_groups": {
                  "analysis": [str(analysis), str(mapping), str(work / "gate-c.json")],
                  "artifacts": [str(work / "build-evidence.json"), str(work / "runtime-results.json")],
+                 "skill-policy": skill_policy_inputs + [context_receipt("validation")],
              },
              "outputs": [str(target / "conversion-report.md")]},
         ],
@@ -711,6 +753,7 @@ def main() -> None:
     write_json(config_path, config)
     print(json.dumps({
         "config": str(config_path), "target": str(target),
+        "kuikly_root": str(kuikly), "miniapp_root": str(miniapp),
         "package_root": package_root, "mode": mode,
         "source_kind": source_kind, "target_kind": target_kind,
     }, ensure_ascii=False))

@@ -33,14 +33,14 @@
 默认完整转换不要求使用者手写本配置。执行：
 
 ```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/create_pipeline_config.py \
-  /absolute/ExamplePage.kt --run
+python3 <skill-root>/scripts/create_pipeline_config.py \
+  /absolute/ExamplePage.kt --target /absolute/miniapp/src/package-example/pages/example --run
 ```
 
 脚本会生成 `pipeline-meta.json`、本文件定义的完整八阶段配置和 target lock，然后交给
-`conversion_supervisor.py`；监督器再驱动 `run_conversion_pipeline.py`。只有需要覆盖
-无法唯一推断的分包或目标时才传
-`--package-root`、`--slug` 或 `--target`。
+`conversion_supervisor.py`；监督器再驱动 `run_conversion_pipeline.py`。源码路径用于推断
+Kuikly 根，目标路径用于推断 Taro 根和分包。只有异常布局才传 `--kuikly-root` 或
+`--miniapp-root`；`--package-root` 仅作一致性校验，`--slug` 仅覆盖任务标识。
 
 监督器额外维护：
 
@@ -54,6 +54,10 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `devtools-inspection-request.json`：GUI 检查清单、当前 hash 和回执模板；由 Codex 消费。
 - `devtools-runtime-receipt.json`：IDE/WXML/WXSS/console、首屏、截图、UI/交互差异和 cases 的
   当前运行回执；不得由使用者手写。
+- `skill-context/<phase>-request.json`：Gate B、implementation、validation 当前必须读取的 Skill
+  reference 章节和 canonical 任务事实，逐文件绑定内容 hash。
+- `skill-context/<phase>-receipt.json`：Codex 完成逐项阅读后的显式确认；知识库、脚本、阅读计划或
+  任务事实变化后自动失效，不得自动生成或预先确认。
 
 ## 3. target_lock
 
@@ -93,7 +97,9 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `id`：阶段名。
 - `command`：argv 数组。
 - `cwd`：执行目录。
-- `input_groups`：按 `analysis`、`target`、`artifacts` 等责任分组的输入；分别计算 hash。
+- `input_groups`：按 `analysis`、`target`、`artifacts`、`skill-policy` 等责任分组的输入；分别计算
+  hash。完整转换的 `skill-policy` 必须包含 `SKILL.md`、`agents/openai.yaml`、`references/`、
+  `scripts/` 和当前阶段知识回执。
 - `inputs`：旧配置兼容字段；未提供 `input_groups` 时归入 `default` 组。
 - `outputs`：成功后必须存在的产物。
 - `hash_paths`：纳入输入 hash 的文件或目录。
@@ -129,6 +135,12 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 `waiting-codex` 是可恢复暂停，不强制运行 finalize。mapping 输入哈希忽略 finalize 生成的顶层
 `audit` 投影，但仍包含 mapping entries、target evidence 和 parity 等语义字段，避免 audit 时间戳
 造成 Gate C/finalize 自失效循环。
+
+Gate B、implementation 或 pre-delivery 返回 `waiting-codex` 且存在当前
+`skill-context/<phase>-request.json` 时，监督器必须细分为 `waiting-skill-context`。Codex 逐项读取
+`required_reads` 后执行 request 内的 `ack_command`；缺失、旧 hash 或 required_reads 不一致的
+回执不能放行。Skill policy 目录参与每阶段 fingerprint，因此新增/修改 reference 或脚本也会让旧
+complete 状态失效。
 
 runtime 返回 `waiting-codex` 时监督器必须细分为 `waiting-devtools-inspection`：DevTools 已由
 `devtools_runtime_gate.py` 自动打开，`next_action.kind=inspect-wechat-devtools`。Codex 使用 GUI 控制

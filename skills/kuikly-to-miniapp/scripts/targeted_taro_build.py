@@ -56,7 +56,7 @@ def detect_kind(relative_entry: Path, requested: str) -> str:
 
 def app_config(relative_entry: Path, kind: str) -> str:
     target_route = without_suffix(relative_entry)
-    pages = ["__kuikly_target__/index"]
+    pages = ["kuikly-target/index"]
     subpackages = []
     if kind == "page":
         parts = relative_entry.parts
@@ -66,7 +66,9 @@ def app_config(relative_entry: Path, kind: str) -> str:
             page = without_suffix(Path(*parts[page_index:]))
             subpackages.append({"root": root, "pages": [page]})
         else:
-            pages.append(target_route)
+            # A page target is the runtime subject, so make it the launch page.
+            # This also avoids DevTools hiding failures behind the build harness.
+            pages = [target_route]
     config = {
         "pages": pages,
         "window": {"navigationBarTitleText": "Kuikly Target Build"},
@@ -146,7 +148,7 @@ def prepare_project(project: Path, miniapp_root: Path, entry: Path, kind: str) -
         "@import '@assets/styles/iconfont.scss';\n",
     )
     write_text(
-        project / "src" / "__kuikly_target__" / "index.jsx",
+        project / "src" / "kuikly-target" / "index.jsx",
         harness_source(relative_entry, kind),
     )
     return relative_entry

@@ -9,13 +9,14 @@
 
 ### 1.1 最小输入
 
-只要求一个 Kuikly Kotlin `@Page` 或 `ComposeView` 绝对路径。Skill 自动识别 page/component、
-pageId、slug、候选分包、工作区和 create/sync 模式；无法唯一推断时才向用户确认。
+要求一个 Kuikly Kotlin `@Page` 或 `ComposeView` 绝对路径，以及一个 Taro 目标页面/组件目录
+绝对路径。Skill 自动识别 page/component、pageId、slug、两个项目根、目标分包、工作区和
+create/sync 模式；任一路径缺失或不是绝对路径都不得进入流水线。
 
 ### 1.2 可选输入
 
 - `create|compare|sync|audit`
-- 已有/期望目标路径、分包和 slug
+- slug；异常工程布局下显式覆盖 Kuikly/Taro 根
 - 是否允许修改共享组件
 - 是否要求 DevTools、真机或发布级全应用回归
 
@@ -98,7 +99,8 @@ source facts → refined delivery facts → reviewed mapping/interaction plan
 完整转换使用：
 
 ```bash
-python3 scripts/create_pipeline_config.py <absolute-source.kt> --run
+python3 scripts/create_pipeline_config.py <absolute-source.kt> \
+  --target <absolute-target-dir> --run
 ```
 
 它创建并监督八阶段流水线。手工诊断只在定位具体阶段时调用单脚本；命令、恢复、hash、

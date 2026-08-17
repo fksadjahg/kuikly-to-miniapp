@@ -58,7 +58,8 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 
 ## 3. 搜索根与文件优先级
 
-默认项目根是 `/Users/tangli/Desktop/wgcode/kuikly`。从入口文件向上识别 Gradle/KMP 模块，并按以下优先级扩展：
+项目根从用户给出的源码绝对路径向上识别：优先取最近同时含 `settings.gradle(.kts)` 和
+`gradlew` 的 Gradle/KMP 根，否则回退最近 `.git` 根。不得设置用户目录默认值。根确定后按以下优先级扩展：
 
 1. 入口文件全文；
 2. Page 所在 feature 根目录下全部 Kotlin 文件；

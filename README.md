@@ -5,23 +5,32 @@ Kotlin `@Page` 或 `ComposeView` 转换、同步或审计为业务等价的 Taro
 
 ## 使用与入口
 
-最少只需提供一个绝对源码路径：
+必须同时提供 Kuikly 源文件和 Taro 目标目录的绝对路径：
 
 ```text
-使用 $kuikly-to-miniapp，将 /Users/tangli/Desktop/wgcode/kuikly/.../ExamplePage.kt 完整转换成 Taro 小程序页面
+$kuikly-to-miniapp 完成页面（组件）转换。
+Kuikly 源文件：
+/绝对路径/kuikly/.../ExamplePage.kt
+Taro 目标页面（组件）：
+/绝对路径/miniapp/src/package-xxx/pages/example
 ```
 
-可选说明 `create|compare|sync|audit`、现有目标路径、分包、slug、共享组件修改权限和验证深度；
+可选说明 `create|compare|sync|audit`、slug、共享组件修改权限和验证深度；
 使用者不需要编写 JSON、IR 或 mapping。
 显式页面目标可位于已注册分包内的任意目录；流水线会把相对分包根的实际 `page_path` 写入
-target lock，并用同一路径完成路由注册、隔离构建、runtime 和终态校验。未指定目标时仍默认
-生成到 `<package-root>/pages/<slug>`。
+target lock，并用同一路径完成路由注册、隔离构建、runtime 和终态校验。目标路径不可省略。
+Kuikly 根从源码祖先的 Gradle/Git 标记识别，Taro 根从目标祖先的 `package.json` 和
+`src/app.jsx` 识别，分包取目标相对 `<miniapp-root>/src` 的第一段。
 
 - Skill 入口：[`skills/kuikly-to-miniapp/SKILL.md`](./skills/kuikly-to-miniapp/SKILL.md)
+- Codex 发现入口：仓库内 `.agents/skills/kuikly-to-miniapp`，以及用户级
+  `$HOME/.agents/skills/kuikly-to-miniapp`、`${CODEX_HOME:-$HOME/.codex}/skills/kuikly-to-miniapp`；
+  三者都只用符号链接指向上述唯一 Skill 目录
+- 分发时复制/打包 `skills/kuikly-to-miniapp/` 实体目录或整个仓库；不要只分发一个失去相对
+  目标的符号链接。安装后的 Skill 必须同时包含 `SKILL.md`、`agents/`、`references/` 和 `scripts/`
 - UI 默认提示：[`agents/openai.yaml`](./skills/kuikly-to-miniapp/agents/openai.yaml)
-- 完整自动转换入口：`scripts/create_pipeline_config.py <absolute-source.kt> --run`
-- 默认 Kuikly 根：`/Users/tangli/Desktop/wgcode/kuikly`
-- 默认 Taro 根：`/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro`
+- 完整自动转换入口：`scripts/create_pipeline_config.py <absolute-source.kt> --target <absolute-target-dir> --run`
+- 异常布局覆盖：`--kuikly-root <absolute-root>`、`--miniapp-root <absolute-root>`；正常调用无需传根目录
 - 临时工作区：`/tmp/kuikly-to-miniapp/<slug>/`
 
 ## 固定流程
@@ -42,6 +51,10 @@ target lock，并用同一路径完成路由注册、隔离构建、runtime 和�
 
 状态恢复、输入 hash、target lock、验证缓存和有界自修复只在
 [`pipeline-config.md`](./skills/kuikly-to-miniapp/references/workflow/pipeline-config.md) 维护。
+Gate B、implementation 和 validation 前会生成 `skill-context/<phase>-request.json` 并暂停为
+`waiting-skill-context`；Codex 必须逐项读取其中的 Skill reference 章节与任务事实，再执行
+`ack_command`。回执绑定内容 hash，且 `SKILL.md`、`agents/openai.yaml`、`references/`、`scripts/`
+全部进入八阶段 fingerprint，因此知识库或脚本变化会让旧证据失效。
 用户明确要求组件 Demo 时，Demo 仍是独立页面事实源；preserve 自定义组件的宿主布局合同分别以
 [`source-analysis-rules.md`](./skills/kuikly-to-miniapp/references/kuikly/source-analysis-rules.md)、
 [`mapping-rules.md`](./skills/kuikly-to-miniapp/references/mapping/mapping-rules.md) 和
@@ -53,6 +66,8 @@ Gate B 只把 `interaction-contracts.draft.json` 中明确标记为 `reviewed` �
 预交付证据同步在找到目标符号时把 `planned`/`inherited` 收口为 `implemented`，并写入 `static-source-evidence`，避免 Gate C 把已实现条目误判成完全没有验证记录；该标记不冒充运行时验证。
 语义分析的资源常量解析优先使用 UI 节点所在 Kotlin 文件的同名符号，避免不同组件里的
 `ICON_*` 常量互相制造假歧义；无显式类型的布尔调用、枚举常量和泛型集合构造也会保留可审计类型。
+源码收集器把 `Owner.NestedType` / `Owner.Member` 中的大写 selector 归入已解析的 owner 依赖，
+不再把 selector token 误报为独立未解析项目符号；真正的 bare symbol 仍按严格规则解析。
 纯 `renderList`/`vfor*` 重复区若源码未声明刷新或分页，会记录明确的 not-present 结论；
 `return@renderList` 标签不再被误识别为第二个列表。
 组件覆盖检查把 Kuikly `Scroller` 视为 Taro `ScrollView` 的框架内联别名，编译证据仍要求非空 WXML。
@@ -92,13 +107,15 @@ pre-delivery/build/runtime 重新修复。没有业务交互也必须执行 `__f
 
 | 类型 | 脚本 | 说明 |
 |---|---|---|
-| 主入口 | `create_pipeline_config.py`、`conversion_supervisor.py`、`run_conversion_pipeline.py`、`finalize_conversion_report.py` | 创建、监督、恢复和收口完整转换 |
+| 主入口 | `create_pipeline_config.py`、`project_roots.py`、`conversion_supervisor.py`、`run_conversion_pipeline.py`、`finalize_conversion_report.py`、`skill_execution_context.py` | 从两个绝对路径识别工程、创建、监督、知识阅读回执、恢复和收口完整转换 |
 | 分析/规划 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py`、`enforce_generation_gates.py` | 生成源事实与 Gate A/B 证据 |
 | 实现/集成 | `generate_taro_from_ir.py`、`sync_mapping_evidence.py`、`register_route.py` | 生成受支持合同并回填实现证据 |
 | 构建/runtime/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`devtools_runtime_gate.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建、强制 DevTools/首屏/截图差异回执、UI 矩阵反查与最终门禁 |
 
 隔离构建会把锁定分包页提升为临时项目 `pages` 条目；流水线同时接受该扁平路由形态与真实项目
 `subPackages` 注册形态，但仍要求编译入口路径与锁定 `package_root/page_path` 完全一致。
+页面目标会直接作为隔离项目首个启动页；仅组件目标使用 `kuikly-target/index` 测试壳，避免微信
+保留目录命名导致产物被忽略，并确保 DevTools 首屏始终对应当前锁定目标。
 隔离产物的 DevTools 配置会规范为产物根目录 `./`、测试 AppID 和关闭域名校验，避免复制生产
 `miniprogramRoot` 或账号无生产 AppID 权限导致 GUI 把构建成功误报成 `app.json` 缺失。
 | 可选工具 | `batch_pages.py`、`generate_miniapp_page.py`、`self_heal_loop.py` | 仅用于显式批量脚手架、旧中性 scaffold 或已注册确定性修复器 |
@@ -108,7 +125,8 @@ pre-delivery/build/runtime 重新修复。没有业务交互也必须执行 `__f
 JSX/SCSS。旧的独立草稿入口已合并删除。`validate_output.sh` 保留原参数，但源码和
 递归 WXML 各只校验一次。
 
-测试集中在 [`tests/test_conversion_pipeline.py`](./skills/kuikly-to-miniapp/tests/test_conversion_pipeline.py)，
+流水线回归集中在 [`tests/test_conversion_pipeline.py`](./skills/kuikly-to-miniapp/tests/test_conversion_pipeline.py)，
+知识回执回归见 [`tests/test_skill_execution_context.py`](./skills/kuikly-to-miniapp/tests/test_skill_execution_context.py)；
 fixtures 和 golden 只提供可重复输入与期望，不参与实际转换，也不会在调用 Skill 时自动加载。
 
 ## 维护与同步
@@ -116,10 +134,10 @@ fixtures 和 golden 只提供可重复输入与期望，不参与实际转换，
 修改 Skill 后至少运行：
 
 ```bash
-python3 /Users/tangli/.codex/skills/.system/skill-creator/scripts/quick_validate.py \
-  /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp
-PYTHONDONTWRITEBYTECODE=1 python3 -m unittest \
-  skills/kuikly-to-miniapp/tests/test_conversion_pipeline.py
+python3 "${CODEX_HOME:-$HOME/.codex}/skills/.system/skill-creator/scripts/quick_validate.py" \
+  skills/kuikly-to-miniapp
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover \
+  -s skills/kuikly-to-miniapp/tests -p 'test_*.py'
 ```
 
 任何 `.codex` 行为、路径、脚本、reference、输出或完成标准变更都必须同步检查本文件，并验证

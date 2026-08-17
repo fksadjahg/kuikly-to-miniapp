@@ -15,10 +15,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from probe_conversion import build_probe
-
-
-DEFAULT_KUIKLY_ROOT = Path("/Users/tangli/Desktop/wgcode/kuikly")
-DEFAULT_MINIAPP_ROOT = Path("/Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro")
+from project_roots import (
+    absolute_path,
+    package_root_from_target,
+    resolve_kuikly_root,
+    resolve_miniapp_root,
+)
 MAPPING_LEVELS = {
     "direct", "reuse", "composed", "project-adapter", "degraded", "manual",
     "unsupported", "reuse-component", "new-component", "composed-inline",
@@ -45,13 +47,6 @@ def detect_source_kind(text):
     if re.search(r"\b(?:ComposeView|DeclarativeBaseView)\s*<", text):
         return "component"
     return None
-
-
-def ensure_under(path, root, label):
-    try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise SystemExit(f"{label} must be under {root}: {path}") from exc
 
 
 def build_ir(analysis, source_analysis=None):
@@ -282,9 +277,19 @@ def main():
     parser.add_argument("source", help="Kuikly @Page or ComposeView Kotlin source path")
     parser.add_argument("--source-kind", choices=("auto", "page", "component"), default="auto")
     parser.add_argument("--mode", choices=("create", "compare", "sync", "audit"), default="create")
-    parser.add_argument("--kuikly-root", default=str(DEFAULT_KUIKLY_ROOT))
-    parser.add_argument("--miniapp-root", default=str(DEFAULT_MINIAPP_ROOT))
-    parser.add_argument("--target", help="Existing or desired target page/component path")
+    parser.add_argument(
+        "--kuikly-root",
+        help="Optional absolute override; otherwise inferred from the source ancestors",
+    )
+    parser.add_argument(
+        "--miniapp-root",
+        help="Optional absolute override; otherwise inferred from the target ancestors",
+    )
+    parser.add_argument(
+        "--target",
+        required=True,
+        help="Absolute existing or desired target page/component directory",
+    )
     parser.add_argument("--package-root", help="Desired miniapp subpackage, such as package-list")
     parser.add_argument("--slug", help="Desired target page/component slug")
     parser.add_argument("--work-dir", help="Artifact directory; defaults to /tmp/kuikly-to-miniapp/<slug>")
@@ -312,16 +317,24 @@ def main():
     )
     args = parser.parse_args()
 
-    source = Path(args.source).expanduser().resolve()
-    kuikly_root = Path(args.kuikly_root).expanduser().resolve()
-    miniapp_root = Path(args.miniapp_root).expanduser().resolve()
+    try:
+        source = absolute_path(args.source, "Kuikly source")
+        target = absolute_path(args.target, "Taro target")
+        kuikly_root = resolve_kuikly_root(source, args.kuikly_root)
+        miniapp_root = resolve_miniapp_root(target, args.miniapp_root)
+        inferred_package_root = package_root_from_target(target, miniapp_root)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
     if not source.is_file():
         raise SystemExit(f"Source file does not exist: {source}")
     if source.suffix != ".kt":
         raise SystemExit(f"Source must be a Kotlin .kt file: {source}")
-    if not miniapp_root.joinpath("src", "app.jsx").is_file():
-        raise SystemExit(f"Not the expected miniapp project (missing src/app.jsx): {miniapp_root}")
-    ensure_under(source, kuikly_root, "Source")
+    if args.package_root and args.package_root != inferred_package_root:
+        raise SystemExit(
+            f"--package-root={args.package_root} conflicts with target package "
+            f"{inferred_package_root}"
+        )
+    package_root = args.package_root or inferred_package_root
 
     text = source.read_text(encoding="utf-8", errors="replace")
     detected_kind = detect_source_kind(text)
@@ -334,10 +347,6 @@ def main():
     slug = args.slug or to_slug(source.stem.removesuffix("Page").removesuffix("View"))
     work_dir = Path(args.work_dir).expanduser().resolve() if args.work_dir else Path("/tmp/kuikly-to-miniapp") / slug
     work_dir.mkdir(parents=True, exist_ok=True)
-    target = Path(args.target).expanduser().resolve() if args.target else None
-    if target:
-        ensure_under(target, miniapp_root, "Target")
-
     # Every Page and ComposeView enters the same pipeline.  This cheap probe only
     # selects the initial breadth; collector evidence and Gate A promote it when
     # the source turns out to be more complex than the entry file suggests.
@@ -375,8 +384,8 @@ def main():
         "source": {"path": str(source), "kind": source_kind, "kuikly_root": str(kuikly_root)},
         "target": {
             "miniapp_root": str(miniapp_root),
-            "path": str(target) if target else None,
-            "package_root": args.package_root,
+            "path": str(target),
+            "package_root": package_root,
             "slug": slug,
         },
         "safety": {

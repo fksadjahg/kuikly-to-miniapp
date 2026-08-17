@@ -72,7 +72,7 @@ Gate B 失败时必须生成 `unresolved-decisions.json`，只列未完成规划
 python3 scripts/draft_mapping_from_analysis.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
   --component-inventory /tmp/kuikly-to-miniapp/<slug>/component-inventory.json \
-  --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
+  --miniapp-root <miniapp-root> \
   --tiers required,supporting
 
 python3 scripts/enforce_generation_gates.py \
@@ -202,7 +202,7 @@ python3 scripts/compare_component_coverage.py \
   --strict
 
 python3 scripts/enforce_delivery_gates.py \
-  --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
+  --miniapp-root <miniapp-root> \
   --build-evidence <target>/build-evidence.json \
   --runtime-results <target>/runtime-results.json \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
@@ -220,7 +220,7 @@ python3 scripts/finalize_conversion_report.py \
   --source-analysis /tmp/kuikly-to-miniapp/<slug>/source-analysis.refined.json \
   --mapping /tmp/kuikly-to-miniapp/<slug>/mapping-inventory.resolved.json \
   --source <kuikly-source.kt> \
-  --miniapp-root /Users/tangli/Desktop/wgcode/miniapp/wsxc_miniapp_taro \
+  --miniapp-root <miniapp-root> \
   --target <target-dir> \
   --compiled-target <compiled-dir> \
   --output-md <target-dir>/conversion-report.md \

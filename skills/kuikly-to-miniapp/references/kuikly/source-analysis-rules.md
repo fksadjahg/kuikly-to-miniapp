@@ -31,7 +31,7 @@
 标准命令：
 
 ```bash
-python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/analyze_source_semantics.py \
+python3 <skill-root>/scripts/analyze_source_semantics.py \
   --analysis /tmp/kuikly-to-miniapp/<slug>/analysis.json \
   --context /tmp/kuikly-to-miniapp/<slug>/source-context.md \
   --output /tmp/kuikly-to-miniapp/<slug>/source-analysis.json \
