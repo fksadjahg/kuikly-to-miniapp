@@ -24,6 +24,12 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 不能因为“同目录”“同 feature”或“被扫描到”自动成为页面责任。每个可达文件必须带
 入口路径证据；缺少可达边时回到 collector 修复，不能让下游用去重掩盖污染。
 
+页面的默认责任前沿是：feature 内的入口可达实现，加上这些实现直接引用的第一层外部公开合同。
+外部合同自身完整物化，合同背后的私有传递 import 继续留在候选图。若 Analyzer 从合同源码证明
+页面转换依赖其私有状态、副作用、错误/settle 顺序、平台实现或未写明行为，只提升该条边并再次
+求闭包；不得把“外部”当成永不分析，也不得让 BasePager/Router/网络门面把整套 core 私有实现
+自动变成页面责任。
+
 ## 2. 收集目标与完成定义
 
 入口可能是：
@@ -45,7 +51,7 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 
 仅收集入口文件、仅收集 `body()`、仅依赖 import 列表或达到脚本深度上限，均不算完成。
 
-完整收集的交付物必须是一张可审计依赖图，而不只是文件清单。图中每个节点都必须能说明“为什么从入口可达”，每条边都必须能说明“从哪个文件、哪个符号或契约追过去”。后续 Analyzer 和 Mapping 只能基于这张图和 `source-context.md` 继续，不能把没有边的文件当作已证明的运行依赖，也不能把缺边的行为当作不存在。
+完整收集的交付物必须是一张可审计依赖图，而不只是文件清单。图中每个责任节点都必须能说明“为什么从入口可达”，每条边都必须能说明“从哪个文件、哪个符号或契约追过去”。后续 Analyzer 只读取分配给当前能力的 source packet，并把结论写回 canonical analysis；Mapping 只按 source ID 查询这些事实。没有边的候选不能当作已证明的运行依赖，缺边的行为也不能当作不存在。
 
 依赖图最少包含：
 
@@ -60,9 +66,10 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 
 默认项目根是 `/Users/tangli/Desktop/wgcode/kuikly`。从入口文件向上识别 Gradle/KMP 模块，并按以下优先级扩展：
 
-1. 入口文件全文；
-2. Page 所在 feature 根目录下全部 Kotlin 文件；
-3. 入口及 feature 文件实际使用的项目 import、同包声明和扩展函数；
+1. 入口文件及其公开合同；
+2. Page 所在 feature 根目录下全部 Kotlin 文件的轻量候选索引（路径、声明、hash、命中理由），
+   不自动读取或物化原文；
+3. 入口及已证明可达文件实际使用的项目 import、同包声明和扩展函数；
 4. 跨模块业务依赖，如 core、common、album、customer、bcg 等；
 5. `commonMain` 对应的 `androidMain`、`iosMain`、`ohosMain`、`jsMain` 等 `actual` 或平台实现；
 6. 被引用资源目录、配置文件和必要的注册表；
@@ -72,7 +79,7 @@ Collector 必须同时输出并严格区分 `candidate_source_files`（搜索发
 
 ## 4. 通用符号解析算法
 
-对每个已收集 Kotlin 文件循环执行，直到没有新增业务符号：
+对每个入口可达 Kotlin 文件循环执行，直到没有新增业务边；同时保留更宽的候选索引用于消歧：
 
 1. 去除注释后解析 `package`、显式 import、别名 import 和通配 import。
 2. 只对正文中真实使用的 import 入队；别名按本地名解析，通配 import 按包内实际命中的声明解析。
@@ -160,7 +167,7 @@ rg -n --glob '*.kt' '\bFoo\s*\(|\bFoo\.' <project-root>
 
 组件作为入口时，调用方审查是强制项。Collector 必须发现全部调用点候选，再按必填/可选
 Attr、Event、imperative ref、回调、条件/集合使用和 Demo 路径做贪心覆盖排序。只有排名最高的
-两个代表调用点进入完整源码上下文和入口可达证据；其余候选保留路径、命中位置、覆盖信号、
+两个代表调用点被提升为入口责任并进入对应能力包；其余候选保留路径、命中位置、覆盖信号、
 分数和未选状态，不能因未进入上下文而被当成不存在。两个调用点仍无法覆盖公开合同则 Gate A
 阻断并要求人工提升具体调用点，禁止简单提高到几十个调用文件。
 
@@ -188,7 +195,9 @@ Attr、Event、imperative ref、回调、条件/集合使用和 Demo 路径做�
 - close result、Notify、`wgEvent` 等返回或实时通信；
 - share/scene/deep-link 等非普通入口。
 
-若 Router 文件存在大量无关路由，只截取仍需在上下文索引中明确记录完整文件路径和相关声明；生成 source bundle 时优先保留完整原文件，避免丢失隐藏分支。
+若 Router 文件存在大量无关路由，只提升当前入口实际使用的路由声明和消费边。Router 文件本身
+仍属于责任源码时必须整文件或以连续无损区间进入 interaction packet；无关路由只做结构化
+disposition，不能把整个 Router 生态继续递归，也不能用随意摘录隐藏遗漏范围。
 
 ### 5.7 Helper、Manager、Util 与扩展函数
 
@@ -254,17 +263,23 @@ Attr、Event、imperative ref、回调、条件/集合使用和 Demo 路径做�
 
 ## 6. 递归、容量与停止规则
 
-页面默认参数 `max-depth=6`、`max-external-depth=3`、`max-files=400` 并开启 `--auto-escalate`；一旦因限制截断，会沿完备性阶梯自动抬高到 `10/5/800`、再至 `14/8/1200`。组件默认参数为 `3/1/40` 且**关闭自动扩容**，防止一个基础组件沿通用 helper、同名符号或 Demo 反向链吞入整个 core。只有确认 `unexpanded_dependencies` 是真实入口依赖后，组件任务才显式传 `--auto-escalate`，并把理由写入批次工作区。两种模式都把 `escalation_steps` 写入 coverage。触发阈值或升到顶仍截断时：
+页面默认参数 `max-depth=6`、`max-external-depth=3`、`max-files=400` 并开启 `--auto-escalate`；一旦因限制截断，会沿完备性阶梯自动抬高到 `10/5/800`、再至 `14/8/1200`。组件默认参数为 `3/1/40` 且**关闭自动扩容**，防止一个基础组件沿通用 helper、同名符号或 Demo 反向链吞入整个 core。只有确认 `unexpanded_dependencies` 是真实入口依赖后，组件任务才显式传 `--auto-escalate`，并把理由写入批次工作区。两种模式都把 `escalation_steps` 写入 coverage。这里的阈值只约束图发现，不授权把所有发现文件放进 Agent 上下文。触发阈值或升到顶仍截断时：
 
-Collector 还执行两项不可软化的过收集门禁：
+Collector/packet builder 还执行三项不可软化的上下文门禁：
 
-- 实际生成的 `source-context.md` 不得超过 `2 * 1024 * 1024` 字节；
-- 前向候选文件数不得超过 `max(12, entry_reachable × 4)`。
+- `source-context.md` 必须是最多 16 KiB 的导航索引，不含 Kotlin 原文；
+- 单个 `source-slices/*.md` 不得超过 64 KiB；普通文件保持完整，超大文件按连续源码区间
+  无损拆包，所有区间必须首尾相接并绑定原文件/区间 hash；
+- `candidate-only` 文件不得进入任何原文包，入口责任文件不得遗漏物化。
 
-超限时保留完整依赖图、候选索引和具体 `collection_blockers`，但
-`complete_enough_to_claim_full_context=false`，Gate A 必须阻断。修复方式是移除没有确认依赖边
-的完整原文、保留轻量候选索引，或提升确有业务责任的具体边；禁止直接提高阈值或截断正文后
-声称完整。
+候选文件很多不是失败；它只说明发现面宽。只有没有入口边却被物化、责任源码未物化、包超预算
+或源码区间不连续才失败。失败时保留完整依赖图、候选索引和具体 `collection_blockers`，但
+`complete_enough_to_claim_full_context=false`，Gate A 必须阻断。修复方式是移除误物化原文、补齐
+真实责任边或修正无损区间；禁止直接提高阈值或截断正文后声称完整。
+
+依赖链必须经过“发现 → 归责 → 分析 → 发现新边 → 再归责”的闭环，直到连续一轮没有新增业务边，
+`dependency_closure.status=closed` 且 `fixed_point_reached=true`。Analyzer 在某能力包里发现新 helper、
+动态契约或平台实现时，只把该具体边退回 Collector；不得因此把整个目录升级为责任范围。
 
 全项目 Kotlin declaration/import/callable 索引使用 gzip JSON 缓存，默认位于
 `/tmp/kuikly-to-miniapp/.cache/kotlin-index/`。缓存绑定项目根、每个 Kotlin 文件的
@@ -312,8 +327,11 @@ Collector 还执行两项不可软化的过收集门禁：
 
 收集结果至少包含：
 
-- `source-context.md`：索引后附每个收集文件的完整原文；
+- `source-context.md`：最多 16 KiB 的导航索引，只列责任/候选摘要和 canonical 产物路径；
 - `analysis.json`：入口身份、参数、状态、生命周期、组件、事件、路由、请求、Module、资源和 coverage；
+- `source-slices/manifest.json`：按能力查询的包、源码区间、hash、字节数和 blocker；
+- `context-budget.json`：峰值/总物化字节、包预算和是否误收候选；
+- `source-read-ledger.json`：源码 hash、所在包、实际读取次数，防止无变化原文重复注入；
 - `dependency_graph`：节点、边、relation、符号、证据、状态；
 - 每个文件的路径、类别、收集原因、引用位置、depth/external depth；
 - `unresolved_project_symbols`；
@@ -322,9 +340,11 @@ Collector 还执行两项不可软化的过收集门禁：
 - `unexpanded_dependencies`；
 - `requires_call_site_review`、`call_site_review_status` 及已发现/已审查调用方；
 - `contract_boundary_leaves`、`contract_boundary_review_status` 及人工接受状态；
-- `truncated` 和触发的具体阈值。
+- `dependency_closure`、`truncated` 和触发的具体阈值。
 
-完整原文优先于只摘取声明。若因容量必须摘取，须同时记录原文件路径、摘取范围、遗漏范围及再次读取方式，且不得把摘取 bundle 称为完整源码上下文。
+“不把原文同时塞进一个上下文”不等于“省略源码”。责任源码必须被完整覆盖：普通文件整文件进入
+一个包，超大文件的连续区间合起来必须无遗漏还原原文。Agent 每次只读当前能力/区间包，先把事实
+写回 source-analysis，再读下一包；不得一次注入全部包或把自然语言摘要当作未读区间的证据。
 
 ## 8. 收集验收清单
 
@@ -344,7 +364,7 @@ Collector 还执行两项不可软化的过收集门禁：
 - [ ] `unexpanded_dependencies` 为空，或每项已有书面处置和下一步。
 - [ ] `truncated=false`，无未展开依赖。
 - [ ] `unresolved_project_symbols` 为空，或每项已有明确人工处置。
-- [ ] bundle 中的文件可从“收集原因”追溯到入口。
+- [ ] 每个能力包中的文件/区间可从“收集原因”和入口责任边追溯到入口；candidate-only 原文为零。
 
 任一项不满足时，源码收集门禁未通过。后续可以继续调查，但不得宣称页面/组件已经被完整理解，也不得据此宣称转换完成。
 

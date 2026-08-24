@@ -184,9 +184,12 @@ COLLECTION_ESCALATION_LADDER = (
     {"max_depth": 14, "max_external_depth": 8, "max_files": 1200},
 )
 INDEX_CACHE_SCHEMA_VERSION = 1
-MAX_SOURCE_CONTEXT_BYTES = 2 * 1024 * 1024
+COLLECTION_MODEL_VERSION = "2.0-wide-index-narrow-materialization"
+# source-context.md is now an agent navigation index. Raw Kotlin is materialized
+# later as capability-scoped packets, each with its own 64 KiB budget.
+MAX_SOURCE_CONTEXT_BYTES = 16 * 1024
+MAX_CAPABILITY_PACKET_BYTES = 64 * 1024
 MAX_CANDIDATE_REACHABLE_RATIO = 4.0
-MIN_CANDIDATES_FOR_RATIO_GATE = 12
 COMPONENT_REPRESENTATIVE_CALL_SITES = 2
 HERITAGE_RE = re.compile(
     r"(?:^|\n)\s*(?:(?:public|private|internal|protected|open|abstract|sealed|data|"
@@ -1008,18 +1011,12 @@ def collect_sources(
         and any(part.lower() in {"demo", "demos", "sample", "samples"} for part in source_path.parts)
     )
 
-    if include_feature:
-        for path in sorted(iter_kotlin_files(feature_root)):
-            if path == source_path:
-                continue
-            if len(collected) >= max_files:
-                truncated = True
-                unexpanded.append(unexpanded_item(
-                    source_path, f"same feature root {feature_root.name}", "max_files", target=path,
-                ))
-                break
-            collected[path] = {"depth": 1, "external_depth": 0, "reason": f"same feature root {feature_root.name}"}
-            queue.append(path)
+    # A same-feature scan is discovery evidence, not a Kotlin reachability edge.
+    # Older collector versions seeded every sibling into this queue and then
+    # recursively expanded each sibling's imports. That made unrelated pages,
+    # dialogs and ViewModels look like entry responsibility. The caller still
+    # builds a complete feature candidate index from the repository metadata,
+    # but only dependencies resolved from the requested entry enter this queue.
 
     expanded = set()
     while queue:
@@ -1674,150 +1671,78 @@ def render_context_bundle(source_files, metadata, analysis):
         f"Source kind: `{analysis['source_kind']}`",
         f"Public identity: `{analysis['page_id']}`",
         f"Requested source: `{analysis['source_path']}`",
-        f"Collected Kotlin files: {len(source_files)}",
+        f"Entry-responsibility Kotlin files: {len(source_files)}",
         f"Collection truncated: `{analysis['coverage']['truncated']}`",
-        f"Candidate/reachable ratio: `{analysis['coverage'].get('candidate_reachable_ratio')}`",
+        f"Indexed candidates: `{analysis['coverage'].get('candidate_index_count')}`",
         f"Context bytes: `{analysis['coverage'].get('source_context_bytes', 'calculating')}` / `{MAX_SOURCE_CONTEXT_BYTES}`",
         "",
-        "Read every source section below before implementing the Taro page.",
+        "This file is a navigation index, not a raw-source bundle. Do not load every",
+        "candidate or canonical JSON into Agent context. Read the capability packet",
+        "manifest, then open only the packet/source IDs assigned to the current stage.",
         "",
-        "## Dependency graph",
+        "## Canonical artifacts",
         "",
-        f"Nodes: {len(analysis.get('dependency_graph', {}).get('nodes', []))}; edges: {len(analysis.get('dependency_graph', {}).get('edges', []))}.",
+        "- Full dependency and candidate evidence: `analysis.json`",
+        "- Capability packet index: `source-slices/manifest.json`",
+        "- Context/token budget: `context-budget.json`",
+        "- Raw-source read ledger: `source-read-ledger.json`",
+        "",
+        "## Dependency graph summary",
+        "",
+        f"Nodes: {len(analysis.get('dependency_graph', {}).get('nodes', []))}; edges: {len(analysis.get('dependency_graph', {}).get('edges', []))}. Query `analysis.json` by path/symbol; do not inject it whole.",
         "",
     ]
-    for edge in analysis.get("dependency_graph", {}).get("edges", []):
-        target = edge.get("to") or edge.get("status")
-        lines.append(f"- `{relative_path(Path(edge['from']), Path(analysis['project_root']))}` -> `{target}` ({edge['relation']}: {edge.get('symbol') or edge['reason']})")
     lines.extend([
         "",
         "## Coverage gaps",
         "",
-        f"- Unresolved project symbols: `{analysis['coverage'].get('unresolved_project_symbols', [])}`",
-        f"- Ambiguous project symbols: `{analysis['coverage'].get('ambiguous_project_symbols', [])}`",
-        f"- Unexpanded dependencies: `{analysis['coverage'].get('unexpanded_dependencies', [])}`",
-        f"- Unresolved assets: `{analysis['coverage'].get('unresolved_assets', [])}`",
+        f"- Unresolved project symbols: `{len(analysis['coverage'].get('unresolved_project_symbols') or [])}`",
+        f"- Ambiguous project symbols: `{len(analysis['coverage'].get('ambiguous_project_symbols') or [])}`",
+        f"- Unexpanded dependencies: `{len(analysis['coverage'].get('unexpanded_dependencies') or [])}`",
+        f"- Unresolved assets: `{len(analysis['coverage'].get('unresolved_assets') or [])}`",
         f"- Call-site review: `{analysis['coverage'].get('call_site_review_status')}`",
         f"- Contract boundary review: `{analysis['coverage'].get('contract_boundary_review_status')}`",
-        f"- Contract boundary leaves: `{analysis['coverage'].get('contract_boundary_leaves', [])}`",
-        f"- Collection blockers: `{analysis['coverage'].get('collection_blockers', [])}`",
+        f"- Contract boundary leaves: `{len(analysis['coverage'].get('contract_boundary_leaves') or [])}`",
+        f"- Collection blockers: `{len(analysis['coverage'].get('collection_blockers') or [])}`",
         "",
-        "## Source index",
+        "## Entry-responsibility source index",
         "",
     ])
     call_site_candidates = analysis.get("call_site_candidates") or []
     if call_site_candidates:
         lines.extend(["## Call-site candidate index", ""])
-        for item in call_site_candidates:
+        for item in call_site_candidates[:8]:
             lines.extend([
                 (
                     f"- `{item['relative_path']}` selected=`{item.get('selected')}` "
-                    f"score=`{item.get('score')}` signals=`{item.get('coverage_signals')}` "
-                    f"hits=`{item.get('hits')}`"
+                    f"score=`{item.get('score')}` signals=`{item.get('coverage_signals')}`"
                 ),
-                "```kotlin",
-                item.get("evidence_excerpt") or "",
-                "```",
             ])
+        if len(call_site_candidates) > 8:
+            lines.append(f"- … {len(call_site_candidates) - 8} more; query by call-site path on demand.")
         lines.append("")
-    for index, item in enumerate(source_files, 1):
-        lines.append(f"{index}. `{item['relative_path']}` — {item['reason']}")
-    for index, item in enumerate(source_files, 1):
-        path = Path(item["path"])
-        lines.extend([
-            "",
-            f"## Source {index}: {item['relative_path']}",
-            "",
-            f"Category: `{item['category']}`; dependency depth: `{item['depth']}`; external depth: `{item['external_depth']}`; reason: {item['reason']}.",
-            "",
-            "```kotlin",
-            metadata[path]["text"].rstrip(),
-            "```",
-        ])
-    return "\n".join(lines) + "\n"
-
-
-def render_bounded_context_bundle(source_files, metadata, analysis):
-    """Keep owned sources verbatim and external dependencies as auditable contracts.
-
-    The semantic analyzer reads the canonical paths from analysis.json, so this
-    bundle is the human/agent review artifact. Page-owned feature sources remain
-    complete. External framework/business dependencies keep their exact path,
-    declarations, reason, reachability and a bounded declaration excerpt with a
-    clear re-read instruction; the complete graph remains in analysis.json.
-    """
-    source_label = "Page" if analysis["source_kind"] == "page" else "Component"
-    project_root = Path(analysis["project_root"])
-    owned = [
-        item for item in source_files
-        if item.get("depth") != "reverse" and item.get("external_depth") == 0
-    ]
-    contracts = [item for item in source_files if item not in owned]
-    lines = [
-        f"# Kuikly {source_label} Source Context Bundle",
+    for index, item in enumerate(source_files[:16], 1):
+        lines.append(
+            f"{index}. `{item['relative_path']}` — category=`{item['category']}`; "
+            f"depth=`{item['depth']}`; reason={item['reason']}"
+        )
+    if len(source_files) > 16:
+        lines.append(
+            f"- … {len(source_files) - 16} more responsibility/contract files; "
+            "query `analysis.json.entry_reachable_source_files` or the capability manifest on demand."
+        )
+    candidate_only = analysis.get("candidate_dispositions") or []
+    lines.extend([
         "",
-        f"Source kind: `{analysis['source_kind']}`",
-        f"Public identity: `{analysis['page_id']}`",
-        f"Requested source: `{analysis['source_path']}`",
-        f"Collected Kotlin files: {len(source_files)}",
-        f"Page-owned full sources: {len(owned)}",
-        f"External/reverse contract excerpts: {len(contracts)}",
-        "Collection truncated: `False`",
+        "## Candidate-only summary",
         "",
-        "Page-owned reachable source is included verbatim. External and reverse-call-site "
-        "files are represented by reviewed contract excerpts; re-read the exact source path "
-        "before relying on private behavior not shown here. The complete dependency graph "
-        "and all candidates remain in analysis.json.",
+        f"Candidate-only files: `{len(candidate_only)}`. They remain searchable in `analysis.json` but their raw source must not enter Agent context without a confirmed dependency edge.",
         "",
-        "## Dependency graph summary",
-        "",
-        f"Nodes: {len(analysis.get('dependency_graph', {}).get('nodes', []))}; "
-        f"edges: {len(analysis.get('dependency_graph', {}).get('edges', []))}. "
-        "See analysis.json for every edge and evidence location.",
-        "",
-        "## Source index",
-        "",
-    ]
-    for index, item in enumerate(source_files, 1):
-        mode = "full-source" if item in owned else "contract-excerpt"
-        lines.append(f"{index}. `{item['relative_path']}` — {mode}; {item['reason']}")
-    for index, item in enumerate(source_files, 1):
-        path = Path(item["path"])
-        text = metadata[path]["text"].rstrip()
-        if item not in owned:
-            excerpt_lines = []
-            for line_number, line in enumerate(text.splitlines(), 1):
-                stripped = line.strip()
-                is_header = stripped.startswith(("package ", "import ", "@"))
-                is_contract_declaration = (
-                    not re.match(r"^(?:private|protected)\b", stripped)
-                    and re.search(
-                        r"\b(?:class|interface|object|enum class|data class|fun|val|var)\b",
-                        stripped,
-                    )
-                )
-                if is_header or is_contract_declaration:
-                    bounded_line = line
-                    if len(bounded_line) > 600:
-                        bounded_line = bounded_line[:600] + " … [line excerpt truncated; re-read full source]"
-                    excerpt_lines.append(f"{line_number}: {bounded_line}")
-                if len(excerpt_lines) >= 36:
-                    break
-            text = "\n".join(excerpt_lines)
-        lines.extend([
-            "",
-            f"## Source {index}: {item['relative_path']}",
-            "",
-            f"Category: `{item['category']}`; dependency depth: `{item['depth']}`; "
-            f"external depth: `{item['external_depth']}`; reason: {item['reason']}.",
-        ])
-        if item not in owned:
-            lines.extend([
-                "",
-                f"Contract excerpt only. Full source: `{path}`. Re-read this file before "
-                "depending on private state, side effects, errors, settle order, or platform behavior.",
-            ])
-        lines.extend(["", "```kotlin", text, "```"])
+    ])
+    for item in candidate_only[:16]:
+        lines.append(f"- `{item['relative_path']}` — `{item['disposition']}`")
+    if len(candidate_only) > 16:
+        lines.append(f"- … {len(candidate_only) - 16} more; query `analysis.json.candidate_dispositions` on demand.")
     return "\n".join(lines) + "\n"
 
 
@@ -1836,7 +1761,7 @@ def main():
         help="Source identity. auto detects @Page first, then ComposeView/DeclarativeBaseView.",
     )
     parser.add_argument("--output", help="Optional path to write JSON analysis")
-    parser.add_argument("--context-output", help="Optional Markdown bundle containing every collected Kotlin source")
+    parser.add_argument("--context-output", help="Optional bounded Markdown navigation index; never contains Kotlin raw source")
     parser.add_argument("--project-root", help="Kuikly project search root; auto-detected by default")
     parser.add_argument("--max-depth", type=int, default=None, help="Maximum recursive project-import depth (page: 6; component: 3)")
     parser.add_argument("--max-external-depth", type=int, default=None, help="Maximum recursion outside the page feature root (page: 3; component: 1)")
@@ -1965,6 +1890,50 @@ def main():
         max_files = nxt["max_files"]
     forward_source_files = list(source_files)
     feature_root = find_feature_root(source_path)
+    forward_paths = {item["path"] for item in forward_source_files}
+    candidate_source_files = [
+        {
+            **item,
+            "discovery_status": "resolved-from-entry",
+            "materialization": "responsibility-or-contract",
+        }
+        for item in forward_source_files
+    ]
+    candidate_dispositions = []
+    if include_feature_files:
+        # Keep the old broad feature scan as a lightweight shadow index. It is
+        # useful for detecting missed resolver edges, but directory membership
+        # alone is never enough to materialize raw source or assign business
+        # responsibility.
+        for candidate_path in sorted(iter_kotlin_files(feature_root)):
+            path_value = str(candidate_path)
+            if path_value in forward_paths:
+                continue
+            meta = metadata[candidate_path]
+            candidate = {
+                "path": path_value,
+                "relative_path": relative_path(candidate_path, project_root),
+                "depth": "candidate",
+                "external_depth": 0,
+                "reason": f"same feature root {feature_root.name}; no confirmed entry edge",
+                "category": category_for(candidate_path),
+                "package": meta["package"],
+                "declarations": meta["declarations"],
+                "contract_boundary_leaf": False,
+                "discovery_status": "candidate-only",
+                "materialization": "index-only",
+            }
+            candidate_source_files.append(candidate)
+            candidate_dispositions.append({
+                "path": path_value,
+                "relative_path": candidate["relative_path"],
+                "disposition": "indexed-not-materialized",
+                "reason": "same feature membership is discovery evidence, not an entry reachability edge",
+                "promotion_rule": (
+                    "materialize only after import/same-package/call/DSL/contract evidence "
+                    "connects this file to an entry-responsibility symbol"
+                ),
+            })
     feature_source_files = [
         item for item in forward_source_files
         if Path(item["path"]) == feature_root or feature_root in Path(item["path"]).parents
@@ -1990,8 +1959,8 @@ def main():
         else "required-missing" if contract_boundary_leaves
         else "not-required"
     )
-    # Shared dependencies stay in the source bundle, but their private state must not
-    # masquerade as state owned by the requested business page.
+    # Candidate graph facts may include shared transitive dependencies, but their
+    # private state must not masquerade as state owned by the requested page.
     aggregate, flags = aggregate_analysis(feature_source_files, metadata)
     dependency_aggregate, dependency_flags = aggregate_analysis(forward_source_files, metadata)
     for key, value in dependency_flags.items():
@@ -2066,6 +2035,29 @@ def main():
                 "source_line": edge.get("source_line"),
             }
             queue.append(child)
+    graph_reachable = set(reachable)
+    if source_kind == "page":
+        # A page owns its feature-local implementation plus the first external
+        # contract it actually references. Private imports behind BasePager,
+        # shared UI components, routers, or network engines remain searchable
+        # graph candidates until Analyzer promotes a concrete behavior edge.
+        # This prevents one shared facade from materializing an entire core.
+        feature_owned_paths = {
+            path_value for path_value in graph_reachable
+            if Path(path_value) == feature_root or feature_root in Path(path_value).parents
+        }
+        responsibility_paths = set(feature_owned_paths) | {str(source_path)}
+        for edge in dependency_graph.get("edges", []):
+            edge_from = str(edge.get("from") or "")
+            edge_to = str(edge.get("to") or "")
+            if (
+                edge_from in feature_owned_paths
+                and edge_to in file_nodes
+                and edge.get("status") in {None, "resolved", "confirmed", "candidate"}
+                and edge.get("relation") != "called-by"
+            ):
+                responsibility_paths.add(edge_to)
+        reachable = responsibility_paths
     if source_kind == "component":
         for call_site in call_sites:
             candidate = str(call_site.get("path") or "")
@@ -2077,6 +2069,12 @@ def main():
     for item in source_files:
         next_item = dict(item)
         path_value = str(item.get("path"))
+        if (
+            source_kind == "page"
+            and path_value in reachable
+            and not (Path(path_value) == feature_root or feature_root in Path(path_value).parents)
+        ):
+            next_item["contract_boundary_leaf"] = True
         next_item["reachability"] = (
             "entry-reachable" if path_value in reachable else "collected-candidate"
         )
@@ -2095,6 +2093,70 @@ def main():
             next_item["reachability_path"] = []
         if path_value in reachable:
             entry_reachable_source_files.append(next_item)
+    responsibility_paths = {item["path"] for item in entry_reachable_source_files}
+    responsibility_feature_files = [
+        item for item in entry_reachable_source_files
+        if Path(item["path"]) == feature_root or feature_root in Path(item["path"]).parents
+    ]
+    responsibility_external_files = [
+        item for item in entry_reachable_source_files
+        if item not in responsibility_feature_files and item.get("depth") != "reverse"
+    ]
+    for item in candidate_source_files:
+        path_value = str(item.get("path") or "")
+        if path_value in responsibility_paths:
+            item["discovery_status"] = "resolved-from-entry"
+            item["materialization"] = "responsibility-or-contract"
+            if (
+                source_kind == "page"
+                and not (Path(path_value) == feature_root or feature_root in Path(path_value).parents)
+            ):
+                item["contract_boundary_leaf"] = True
+        else:
+            was_resolved = item.get("discovery_status") == "resolved-from-entry"
+            item["discovery_status"] = "candidate-only"
+            item["materialization"] = "index-only"
+            if was_resolved:
+                candidate_dispositions.append({
+                    "path": path_value,
+                    "relative_path": item.get("relative_path"),
+                    "disposition": "indexed-behind-contract-boundary",
+                    "reason": (
+                        "reachable only through private imports of an external contract; "
+                        "not page responsibility without a promoted behavior edge"
+                    ),
+                    "promotion_rule": (
+                        "promote when Analyzer proves private state, side effects, error/settle order, "
+                        "platform implementation, or another behavior needed by the page"
+                    ),
+                })
+    if source_kind == "page":
+        contract_boundary_leaves = [
+            {
+                "path": item["path"],
+                "reason": item["reason"],
+                "depth": item["depth"],
+                "external_depth": item["external_depth"],
+                "disposition": "materialized-public-contract",
+                "promotion_rule": (
+                    "promote a specific indexed dependency when this file's public contract is "
+                    "insufficient to explain page-visible behavior"
+                ),
+            }
+            for item in entry_reachable_source_files
+            if item.get("contract_boundary_leaf")
+            or not (
+                Path(item["path"]) == feature_root
+                or feature_root in Path(item["path"]).parents
+            )
+        ]
+        # Page boundary leaves are fully materialized and Analyzer-visible;
+        # their private transitive imports stay indexed. This is a mechanical
+        # responsibility policy, not evidence of manual review or a waiver of
+        # unresolved behavior.
+        contract_boundary_review_status = (
+            "policy-bounded-first-external-contract" if contract_boundary_leaves else "not-required"
+        )
     def owned_by_entry(item):
         raw_from = item.get("from") if isinstance(item, dict) else ""
         if not raw_from:
@@ -2156,29 +2218,33 @@ def main():
         },
     }
 
-    forward_paths = {item["path"] for item in forward_source_files}
     forward_reachable_count = sum(
         1 for item in entry_reachable_source_files if item["path"] in forward_paths
     )
-    candidate_count = len(forward_source_files)
+    candidate_count = len(candidate_source_files)
     candidate_reachable_ratio = round(
         candidate_count / max(1, forward_reachable_count), 3
     )
     collection_blockers = []
-    ratio_limit_count = max(
-        MIN_CANDIDATES_FOR_RATIO_GATE,
-        int(max(1, forward_reachable_count) * MAX_CANDIDATE_REACHABLE_RATIO),
-    )
-    if candidate_count > ratio_limit_count:
+    reachable_forward_paths = {
+        item["path"] for item in entry_reachable_source_files
+        if item["path"] in forward_paths
+    }
+    materialized_without_entry_edge = [
+        item for item in candidate_source_files
+        if item.get("materialization") != "index-only"
+        and item["path"] not in reachable_forward_paths
+    ]
+    if materialized_without_entry_edge:
         collection_blockers.append({
-            "kind": "candidate-reachable-ratio-exceeded",
-            "candidate_count": candidate_count,
+            "kind": "unreachable-source-materialized",
+            "materialized_without_entry_edge": len(materialized_without_entry_edge),
             "entry_reachable_count": forward_reachable_count,
-            "ratio": candidate_reachable_ratio,
-            "max_ratio": MAX_CANDIDATE_REACHABLE_RATIO,
+            "allowed_count": 0,
+            "paths": [item["path"] for item in materialized_without_entry_edge[:40]],
             "next_action": (
-                "remove files without confirmed dependency edges from the full-source bundle; "
-                "keep them as indexed candidates only"
+                "move files without confirmed dependency edges to candidate_source_files; "
+                "raw source may be materialized only after a concrete promotion edge"
             ),
         })
     all_call_site_signals = {
@@ -2227,8 +2293,10 @@ def main():
         "directives": aggregate["directives"],
         "assets": asset_locations,
         "urls": aggregate["urls"],
+        "collection_model": COLLECTION_MODEL_VERSION,
         "source_files": source_files,
-        "candidate_source_files": forward_source_files,
+        "candidate_source_files": candidate_source_files,
+        "candidate_dispositions": candidate_dispositions,
         "entry_reachable_source_files": entry_reachable_source_files,
         "dependency_graph": dependency_graph,
         "call_sites": call_sites,
@@ -2238,17 +2306,24 @@ def main():
             "collected_file_count": len(source_files),
             "entry_reachable_file_count": len(entry_reachable_source_files),
             "forward_entry_reachable_file_count": forward_reachable_count,
+            "candidate_index_count": candidate_count,
+            "candidate_only_count": len(candidate_dispositions),
+            "materialized_without_entry_edge_count": len(materialized_without_entry_edge),
             "candidate_reachable_ratio": candidate_reachable_ratio,
             "candidate_reachable_ratio_limit": MAX_CANDIDATE_REACHABLE_RATIO,
             "collection_blockers": collection_blockers,
             "source_context_limit_bytes": MAX_SOURCE_CONTEXT_BYTES,
+            "capability_packet_limit_bytes": MAX_CAPABILITY_PACKET_BYTES,
             "source_index_cache": source_index_cache,
             "representative_call_site_limit": call_site_limit,
             "call_site_candidate_count": len(call_site_candidates),
             "selected_call_site_count": len(call_sites),
             "call_site_signal_gaps": call_site_signal_gaps,
-            "feature_file_count": len(feature_source_files),
-            "external_dependency_file_count": len(external_source_files),
+            "feature_file_count": len(responsibility_feature_files),
+            "external_dependency_file_count": len(responsibility_external_files),
+            "indexed_transitive_external_count": max(
+                0, len(external_source_files) - len(responsibility_external_files)
+            ),
             "contract_boundary_leaves": contract_boundary_leaves,
             "contract_boundary_review_status": contract_boundary_review_status,
             "contract_boundaries_accepted": bool(
@@ -2271,6 +2346,26 @@ def main():
             "unexpanded_dependencies": entry_unexpanded_dependencies,
             "external_coverage_debt_disposition": external_coverage_debt,
             "unresolved_assets": unresolved_assets,
+            "dependency_closure": {
+                "algorithm": "entry-frontier-fixed-point",
+                "fixed_point_reached": bool(
+                    not entry_unexpanded_dependencies
+                    and not entry_unresolved_symbols
+                    and not entry_ambiguous_symbols
+                ),
+                "status": (
+                    "closed"
+                    if not entry_unexpanded_dependencies
+                    and not entry_unresolved_symbols
+                    and not entry_ambiguous_symbols
+                    else "blocked"
+                ),
+                "unresolved_business_edge_count": (
+                    len(entry_unexpanded_dependencies)
+                    + len(entry_unresolved_symbols)
+                    + len(entry_ambiguous_symbols)
+                ),
+            },
             "complete_enough_to_claim_full_context": (
                 not entry_truncated
                 and not entry_unresolved_symbols
@@ -2290,14 +2385,10 @@ def main():
     }
 
     context_content = ""
-    context_bundle_mode = "full-source"
+    context_bundle_mode = "navigation-index"
     for _ in range(3):
-        context_content = render_context_bundle(source_files, metadata, analysis)
+        context_content = render_context_bundle(entry_reachable_source_files, metadata, analysis)
         context_bytes = len(context_content.encode("utf-8"))
-        if context_bytes > MAX_SOURCE_CONTEXT_BYTES and analysis["source_kind"] == "page":
-            context_content = render_bounded_context_bundle(source_files, metadata, analysis)
-            context_bytes = len(context_content.encode("utf-8"))
-            context_bundle_mode = "owned-full-external-contract-excerpts"
         analysis["coverage"]["source_context_bytes"] = context_bytes
         analysis["coverage"]["source_context_bundle_mode"] = context_bundle_mode
         context_blockers = [
@@ -2311,8 +2402,8 @@ def main():
                 "actual_bytes": context_bytes,
                 "max_bytes": MAX_SOURCE_CONTEXT_BYTES,
                 "next_action": (
-                    "shrink the full-source bundle to entry-reachable files and selected "
-                    "contract evidence without dropping dependency-graph candidates"
+                    "shrink navigation samples/counts; keep full candidate/dependency facts "
+                    "in canonical JSON and raw source only in capability packets"
                 ),
             })
         analysis["coverage"]["collection_blockers"] = context_blockers

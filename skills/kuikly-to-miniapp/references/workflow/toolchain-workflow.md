@@ -33,7 +33,8 @@ kind、mode、Kuikly/Miniapp 根、工作区、目标候选、collector 参数�
 | 层 | 输入 | 职责 | Canonical 产物 |
 |---|---|---|---|
 | Request Normalizer | 用户输入 | 路径、模式、边界和 collector 配置 | `conversion-request.json` |
-| Source Collector | Kotlin 入口 | 候选、入口可达依赖、调用点、资源与 coverage | `analysis.json`、`source-context.md` |
+| Source Collector | Kotlin 入口 | 宽候选索引、入口责任依赖、调用点、资源、闭包与 coverage | `analysis.json`、16 KiB 导航 `source-context.md` |
+| Capability Slicer | 责任源码与依赖图 | 按能力/连续源码区间无损物化，阻止候选原文混入 | `source-slices/manifest.json`、`context-budget.json`、`source-read-ledger.json` |
 | Structural Analyzer | 入口可达源码 | AST、UI tree、组件边界 | `kotlin-ast.json`、`component-inventory.json` |
 | Semantic Analyzer | 源码 + AST | 参数、状态、请求、UI、事件、执行边 | `source-analysis.json` |
 | Refiner | 源分析 + collector | delivery tier、framework/noise disposition | `source-analysis.refined.json` |

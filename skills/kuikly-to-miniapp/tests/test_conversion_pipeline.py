@@ -351,6 +351,46 @@ class ConversionPipelineTest(unittest.TestCase):
             self.assertTrue(any("asset_inventory is empty" in item for item in failures))
             self.assertTrue(any("copy_matrix is empty" in item for item in failures))
 
+    def test_gate_a_v2_requires_closed_dependency_and_clean_bounded_context(self):
+        gate = self.load_script_module("enforce_generation_gates.py")
+        analysis = {
+            "coverage": {
+                "truncated": False,
+                "unexpanded_dependencies": [],
+                "ambiguous_project_symbols": [],
+                "unresolved_project_symbols": [],
+                "unresolved_assets": [],
+                "collection_blockers": [],
+                "complete_enough_to_claim_full_context": True,
+                "dependency_closure": {
+                    "status": "closed",
+                    "fixed_point_reached": True,
+                    "unresolved_business_edge_count": 0,
+                },
+                "capability_context": {
+                    "status": "ready",
+                    "blockers": [],
+                    "candidate_only_materialized_count": 0,
+                    "peak_packet_bytes": 48 * 1024,
+                    "max_packet_bytes": 64 * 1024,
+                },
+            },
+        }
+        collector = {"collection_model": "2.0-wide-index-narrow-materialization"}
+        self.assertEqual(gate.coverage_blockers(analysis, collector), [])
+
+        analysis["coverage"]["dependency_closure"]["fixed_point_reached"] = False
+        analysis["coverage"]["capability_context"].update({
+            "status": "blocked",
+            "candidate_only_materialized_count": 1,
+            "peak_packet_bytes": 70 * 1024,
+            "blockers": [{"kind": "candidate-only-materialization-attempt"}],
+        })
+        failures = gate.coverage_blockers(analysis, collector)
+        self.assertTrue(any("closed fixed point" in item for item in failures))
+        self.assertTrue(any("candidate-only raw source" in item for item in failures))
+        self.assertTrue(any("packet budget exceeded" in item for item in failures))
+
     def test_interaction_draft_groups_same_node_gesture_family_and_keeps_review_gate(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-interaction-family-") as temp_value:
             temp = Path(temp_value)
@@ -2095,6 +2135,9 @@ print(json.dumps([{
             )
             self.assertTrue(all(item["mode"] == "agent-readonly" for item in graph["tasks"]))
             self.assertTrue(all(str(target.resolve()) in item["forbidden_writes"] for item in graph["tasks"]))
+            resume = json.loads((temp / "stage-resume.json").read_text())
+            self.assertEqual(resume["current_stage"], "gate-ab")
+            self.assertLessEqual((temp / "stage-resume.json").stat().st_size, 16 * 1024)
 
     def test_supervisor_reserves_ui_worker_for_l2_multi_region_page(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-ui-task-graph-") as temp_value:
@@ -3879,7 +3922,7 @@ class DemoPage {
             self.assertIn("dedicated-demo", dedicated["coverage_signals"])
             self.assertTrue(dedicated["selected"])
 
-    def test_collector_hard_gates_context_size_and_candidate_ratio(self):
+    def test_collector_indexes_broadly_but_materializes_only_responsibility_sources(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-collector-hard-gates-") as temp_value:
             temp = Path(temp_value)
             page = temp / "DensePage.kt"
@@ -3903,12 +3946,24 @@ class DemoPage {
             )
             self.assertEqual(ratio_result.returncode, 0, ratio_result.stderr)
             ratio_analysis = json.loads(ratio_output.read_text(encoding="utf-8"))
-            ratio_kinds = {
-                item["kind"] for item in ratio_analysis["coverage"]["collection_blockers"]
-            }
-            self.assertIn("candidate-reachable-ratio-exceeded", ratio_kinds)
-            self.assertFalse(
-                ratio_analysis["coverage"]["complete_enough_to_claim_full_context"]
+            self.assertEqual(ratio_analysis["coverage"]["candidate_only_count"], 13)
+            self.assertEqual(
+                ratio_analysis["coverage"]["materialized_without_entry_edge_count"], 0
+            )
+            self.assertEqual(
+                ratio_analysis["coverage"]["source_context_bundle_mode"],
+                "navigation-index",
+            )
+            self.assertLessEqual(ratio_context.stat().st_size, 16 * 1024)
+            ratio_bundle = ratio_context.read_text(encoding="utf-8")
+            self.assertNotIn("class Unrelated0", ratio_bundle)
+            self.assertEqual(
+                {
+                    item["discovery_status"]
+                    for item in ratio_analysis["candidate_source_files"]
+                    if Path(item["path"]).name.startswith("Unrelated")
+                },
+                {"candidate-only"},
             )
 
             large_root = temp / "large"
@@ -3935,15 +3990,39 @@ class DemoPage {
             )
             self.assertEqual(size_result.returncode, 0, size_result.stderr)
             size_analysis = json.loads(size_output.read_text(encoding="utf-8"))
-            size_kinds = {
-                item["kind"] for item in size_analysis["coverage"]["collection_blockers"]
-            }
-            self.assertIn("source-context-too-large", size_kinds)
-            self.assertGreater(
-                size_analysis["coverage"]["source_context_bytes"], 2 * 1024 * 1024
+            self.assertEqual(
+                size_analysis["coverage"]["source_context_bundle_mode"],
+                "navigation-index",
             )
+            self.assertLessEqual(size_context.stat().st_size, 16 * 1024)
+            slices = temp / "large-slices"
+            sliced = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", size_output,
+                "--output-dir", slices,
+                "--update-analysis",
+            )
+            self.assertEqual(sliced.returncode, 0, sliced.stderr)
+            size_analysis = json.loads(size_output.read_text(encoding="utf-8"))
+            capability = size_analysis["coverage"]["capability_context"]
+            self.assertEqual(capability["status"], "ready")
+            self.assertEqual(capability["blockers"], [])
+            manifest = json.loads((slices / "manifest.json").read_text())
+            self.assertTrue(all(item["bytes"] <= 64 * 1024 for item in manifest["packets"]))
+            source_ranges = sorted(
+                (
+                    item["char_start"],
+                    item["char_end"],
+                )
+                for packet in manifest["packets"]
+                for item in packet["source_ranges"]
+                if Path(item["source_path"]).name == large_component.name
+            )
+            self.assertEqual(source_ranges[0][0], 0)
+            self.assertEqual(source_ranges[-1][1], len(large_component.read_text()))
+            self.assertTrue(all(left[1] == right[0] for left, right in zip(source_ranges, source_ranges[1:])))
 
-    def test_page_context_keeps_owned_source_and_bounds_external_contracts(self):
+    def test_page_context_is_navigation_only_and_large_contract_is_losslessly_sliced(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-page-context-contracts-") as temp_value:
             temp = Path(temp_value)
             feature = temp / "features" / "stock"
@@ -3983,16 +4062,187 @@ class DemoPage {
             bundle = context.read_text(encoding="utf-8")
             self.assertEqual(
                 analysis["coverage"]["source_context_bundle_mode"],
-                "owned-full-external-contract-excerpts",
+                "navigation-index",
             )
-            self.assertLessEqual(context.stat().st_size, 2 * 1024 * 1024)
-            self.assertIn(owned_marker, bundle)
+            self.assertLessEqual(context.stat().st_size, 16 * 1024)
+            self.assertNotIn(owned_marker, bundle)
             self.assertNotIn(external_marker, bundle)
-            self.assertIn(str(core / "BigContract.kt"), bundle)
+            self.assertIn("core/BigContract.kt", bundle)
+            self.assertIn(
+                "Owned.kt",
+                {Path(item["path"]).name for item in analysis["candidate_dispositions"]},
+            )
             self.assertNotIn(
                 "source-context-too-large",
                 {item["kind"] for item in analysis["coverage"]["collection_blockers"]},
             )
+            sliced = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", output,
+                "--output-dir", temp / "source-slices",
+                "--update-analysis",
+            )
+            self.assertEqual(sliced.returncode, 0, sliced.stderr)
+            updated = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(updated["coverage"]["capability_context"]["status"], "ready")
+            manifest = json.loads(
+                (temp / "source-slices" / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertTrue(all(item["bytes"] <= 64 * 1024 for item in manifest["packets"]))
+            contract_text = (core / "BigContract.kt").read_text(encoding="utf-8")
+            ranges = sorted(
+                (item["char_start"], item["char_end"])
+                for packet in manifest["packets"]
+                for item in packet["source_ranges"]
+                if Path(item["source_path"]).name == "BigContract.kt"
+            )
+            self.assertEqual(ranges[0][0], 0)
+            self.assertEqual(ranges[-1][1], len(contract_text))
+            self.assertTrue(all(left[1] == right[0] for left, right in zip(ranges, ranges[1:])))
+
+    def test_page_same_feature_symbol_is_promoted_but_unrelated_sibling_stays_index_only(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-responsibility-frontier-") as temp_value:
+            temp = Path(temp_value)
+            feature = temp / "features" / "orders"
+            feature.mkdir(parents=True)
+            page = feature / "OrdersPage.kt"
+            used = feature / "OrdersState.kt"
+            unrelated = feature / "OtherDialog.kt"
+            page.write_text(
+                "package feature.orders\n@Page(\"orders\") "
+                "class OrdersPage : BasePager() { val state = OrdersState() }\n",
+                encoding="utf-8",
+            )
+            used.write_text(
+                "package feature.orders\nclass OrdersState { val items = listOf<String>() }\n",
+                encoding="utf-8",
+            )
+            unrelated.write_text(
+                "package feature.orders\nclass OtherDialog { val unrelated = true }\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", page,
+                "--project-root", temp,
+                "--output", output,
+                "--no-auto-escalate",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            reachable_names = {
+                Path(item["path"]).name
+                for item in analysis["entry_reachable_source_files"]
+            }
+            self.assertIn("OrdersPage.kt", reachable_names)
+            self.assertIn("OrdersState.kt", reachable_names)
+            self.assertNotIn("OtherDialog.kt", reachable_names)
+            self.assertIn(
+                "OtherDialog.kt",
+                {Path(item["path"]).name for item in analysis["candidate_dispositions"]},
+            )
+            sliced = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", output,
+                "--output-dir", temp / "source-slices",
+                "--update-analysis",
+            )
+            self.assertEqual(sliced.returncode, 0, sliced.stderr)
+            manifest = json.loads(
+                (temp / "source-slices" / "manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["status"], "ready")
+            self.assertEqual(manifest["candidate_only_materialized_count"], 0)
+            packet_source_names = {
+                Path(path).name
+                for packet in manifest["packets"]
+                for path in packet["source_paths"]
+            }
+            self.assertEqual(packet_source_names, {"OrdersPage.kt", "OrdersState.kt"})
+            packet_id = manifest["packets"][0]["packet_id"]
+            marked = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", output,
+                "--mark-read", packet_id,
+            )
+            self.assertEqual(marked.returncode, 0, marked.stderr)
+            ledger_path = temp / "source-read-ledger.json"
+            ledger = json.loads(ledger_path.read_text())
+            self.assertTrue(any(item["agent_read_count"] == 1 for item in ledger["sources"].values()))
+            rebuilt = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", output,
+                "--output-dir", temp / "source-slices",
+            )
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+            ledger = json.loads(ledger_path.read_text())
+            self.assertTrue(any(item["agent_read_count"] == 1 for item in ledger["sources"].values()))
+
+    def test_page_external_facade_is_materialized_but_private_transitive_import_is_index_only(self):
+        with tempfile.TemporaryDirectory(prefix="kuikly-page-contract-frontier-") as temp_value:
+            temp = Path(temp_value)
+            feature = temp / "features" / "orders"
+            shared = temp / "shared"
+            private = temp / "internal"
+            feature.mkdir(parents=True)
+            shared.mkdir()
+            private.mkdir()
+            page = feature / "OrdersPage.kt"
+            facade = shared / "OrdersFacade.kt"
+            private_impl = private / "PrivateEngine.kt"
+            page.write_text(
+                "package feature.orders\nimport shared.OrdersFacade\n"
+                "@Page(\"orders\") class OrdersPage : BasePager() { val facade = OrdersFacade() }\n",
+                encoding="utf-8",
+            )
+            facade.write_text(
+                "package shared\nimport internal.PrivateEngine\n"
+                "class OrdersFacade { private val engine = PrivateEngine() }\n",
+                encoding="utf-8",
+            )
+            private_impl.write_text(
+                "package internal\nclass PrivateEngine { val unrelatedPrivateDetail = 1 }\n",
+                encoding="utf-8",
+            )
+            output = temp / "analysis.json"
+            result = self.run_script_raw(
+                "analyze_kuikly_page.py", page,
+                "--project-root", temp,
+                "--output", output,
+                "--context-output", temp / "source-context.md",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            analysis = json.loads(output.read_text(encoding="utf-8"))
+            responsibility_names = {
+                Path(item["path"]).name
+                for item in analysis["entry_reachable_source_files"]
+            }
+            self.assertIn("OrdersFacade.kt", responsibility_names)
+            self.assertNotIn("PrivateEngine.kt", responsibility_names)
+            private_candidate = next(
+                item for item in analysis["candidate_source_files"]
+                if Path(item["path"]).name == "PrivateEngine.kt"
+            )
+            self.assertEqual(private_candidate["materialization"], "index-only")
+            self.assertEqual(
+                analysis["coverage"]["contract_boundary_review_status"],
+                "policy-bounded-first-external-contract",
+            )
+            sliced = self.run_script_raw(
+                "build_capability_slices.py",
+                "--analysis", output,
+                "--output-dir", temp / "source-slices",
+                "--update-analysis",
+            )
+            self.assertEqual(sliced.returncode, 0, sliced.stderr)
+            manifest = json.loads((temp / "source-slices" / "manifest.json").read_text())
+            packet_names = {
+                Path(path).name
+                for packet in manifest["packets"]
+                for path in packet["source_paths"]
+            }
+            self.assertIn("OrdersFacade.kt", packet_names)
+            self.assertNotIn("PrivateEngine.kt", packet_names)
 
     def test_kotlin_source_index_cache_hits_and_invalidates(self):
         with tempfile.TemporaryDirectory(prefix="kuikly-index-cache-") as temp_value:
@@ -4470,12 +4720,15 @@ class DemoPage {
             meta = json.loads((work / "pipeline-meta.json").read_text())
             config = json.loads((work / "pipeline-config.json").read_text())
             build = next(item for item in config["stages"] if item["id"] == "build")
+            prepare = next(item for item in config["stages"] if item["id"] == "prepare")
             gate_ab = next(item for item in config["stages"] if item["id"] == "gate-ab")
             gate_c = next(item for item in config["stages"] if item["id"] == "gate-c")
             self.assertEqual(meta["source_kind"], "component")
             self.assertEqual(meta["target_kind"], "page")
             self.assertEqual(config["target_lock"]["route"], "package-a/pages/component-demo/action-sheet/index")
             self.assertEqual(build["command"][build["command"].index("--kind") + 1], "page")
+            self.assertTrue(any(item.endswith("source-slices/manifest.json") for item in prepare["outputs"]))
+            self.assertTrue(any(item.endswith("stage-resume.json") for item in prepare["outputs"]))
             self.assertTrue(any(item.endswith("gate-ab-checkpoints.json") for item in gate_ab["outputs"]))
             self.assertTrue(any(item.endswith("unresolved-decisions.json") for item in gate_ab["outputs"]))
             self.assertTrue(any(item.endswith("validation-manifest.json") for item in gate_c["outputs"]))

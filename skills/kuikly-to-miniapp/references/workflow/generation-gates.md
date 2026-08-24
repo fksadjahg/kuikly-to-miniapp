@@ -5,6 +5,7 @@
 相关脚本：
 
 - `scripts/refine_source_analysis.py`（大页分级 / 框架符号 disposition）
+- `scripts/build_capability_slices.py`（入口责任源码的有界、无损能力包）
 - `scripts/kotlin_ast_analyzer.py`（同时生成 AST/UI 树和 component inventory）
 - `scripts/draft_mapping_from_analysis.py`（mapping 草稿 + reuse 检索建议）
 - `scripts/interaction_contracts.py`（`draft/validate/runtime`）
@@ -42,6 +43,9 @@ python3 scripts/enforce_generation_gates.py \
 - `unexpanded_dependencies` / `ambiguous_project_symbols` / 阻断级 `unresolved_assets` 非空
 - `call_site_review_status == required-missing`
 - `analysis_blockers` 非空
+- `dependency_closure.status != closed`、`fixed_point_reached != true`，或仍有 unresolved business edge
+- `capability_context.status != ready`、任一 packet 超过 64 KiB、责任源码区间缺失/不连续，
+  或 candidate-only 原文被物化
 - `unresolved` 中仍有未写 disposition 的项
 - 源能力对象集合为空
 - **`view_tree.status` 必须为 `complete-tree`，且 `nested_child_count > 0`**（扁平 `candidate-tree` 禁止进业务生成）
@@ -59,6 +63,8 @@ python3 scripts/enforce_generation_gates.py \
 - `delivery.summary.delivery_ready` 不能覆盖 collector/analyzer 的原始事实
 - 框架符号可按 `references/kuikly/framework-symbol-allowlist.json` disposition 为 noise，但必须保留证据
 - 页面收集默认 `6/3/400 + --auto-escalate`；组件默认 `3/1/40 + no-auto-escalate`，只有审核后的真实依赖边可显式扩容；升到允许上限仍脏则必须人工补收，不得进业务生成
+- 候选数量大不是 hard failure；候选只存轻量索引。Gate A 检查的是“责任闭包是否完整”和
+  “原文物化是否干净有界”，不允许为了缩窄上下文丢边，也不允许为了防漏把候选全文塞回去
 
 例外：用户**明确只要 scaffold** 时，可使用 `--scaffold-only`（stage=`scaffold`），只发 soft warning，不得宣称完整转换。
 

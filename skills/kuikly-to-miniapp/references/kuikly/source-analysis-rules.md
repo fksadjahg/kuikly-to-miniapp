@@ -10,7 +10,7 @@
 按 [`../workflow/staged-reading.md`](../workflow/staged-reading.md) 根据 collector inventory
 选择中间章节；按需阅读只减少无关上下文，不改变 §15–17 的完成门禁。
 
-本文规定如何在源码收集完成后，从 Kuikly 完整源码上下文和依赖图中提取可审计的源端业务模型。规则来自 `references/kuikly/kuikly-framework.md` 的运行语义、真实 Page/ComposeView/ViewModel 分析以及历史上常见的遗漏类型。
+本文规定如何在源码收集完成后，从 Kuikly 入口责任源码包和依赖图中提取可审计的源端业务模型。规则来自 `references/kuikly/kuikly-framework.md` 的运行语义、真实 Page/ComposeView/ViewModel 分析以及历史上常见的遗漏类型。
 
 分析阶段只描述 Kuikly 源端事实，不决定 Taro、MobX、组件路径或降级方案。无法从证据确认的源端事实必须进入 `analysis_blockers` 并继续查证，不得用名称猜测。`unresolved` 不再表示“我没分析明白”；它只保留给后续映射/审计中“Kuikly 源能力已确认，但 Taro/小程序不能直接等价实现或需要人工决策”的差异项。
 
@@ -18,15 +18,25 @@
 
 开始 Analyzer 或补全 IR 前必须依次完成：
 
-1. 完整读取 `references/kuikly/kuikly-framework.md`。
-2. 完整读取 `references/kuikly/source-analysis-rules.md`。
-3. 完整读取 Source Collector 输出的 `source-context.md`。
-4. 读取依赖图/源码索引、`analysis.json` 和 coverage；确认 `truncated=false`，未解析项目符号、资源和必需调用方已经处理。
-5. 再进行对象提取、执行关系分析和 IR 补全。
+1. 按 `staged-reading.md` 读取 framework 基础章节和本次能力专题，不加载无关章节。
+2. 读取本文件 §1–2、§15–17 和本次能力专题。
+3. 读取不超过 16 KiB 的 `source-context.md` 导航索引、`source-slices/manifest.json`、
+   `context-budget.json` 和 `source-read-ledger.json`。
+4. 读取依赖图/源码索引、`analysis.json` 和 coverage；确认 `truncated=false`、依赖闭包已收敛，
+   未解析项目符号、资源和必需调用方已经处理。
+5. 每次只读取当前能力或 source ID 对应的不超过 64 KiB packet，提取对象/执行关系并写回
+   canonical source analysis；随后执行 `build_capability_slices.py --analysis <analysis.json>
+   --mark-read <packet-id>` 更新 read ledger，再处理下一包。该命令必须通过 analysis/packet hash
+   校验；禁止同时注入全部 packet 或在未读取时提前记账。
 
 若源码上下文不完整，Analyzer 只能输出 `analysis_status: incomplete-source`，不得把未知内容当作不存在。源码收集规则见 `references/kuikly/source-collection-rules.md`。
 
-自动化入口是 `scripts/analyze_source_semantics.py`。它必须在 Source Collector 之后运行，输入收集层 `analysis.json`、`source-context.md` 和其中的 `dependency_graph`，输出 `source-analysis.json` 与可读 `source-analysis.md`。该脚本结果是语义分析草稿，不是最终人工结论；但凡脚本能证明的对象和边必须结构化输出，凡证明不了的源端事实必须进入 `analysis_blockers` 并被后续解决，不能只留在自然语言说明里，也不能伪装成可接受差异。
+自动化入口是 `scripts/analyze_source_semantics.py`。它必须在 Source Collector 和
+`build_capability_slices.py` 之后运行，输入收集层 `analysis.json`、导航 `source-context.md` 和
+其中的 `dependency_graph`，程序可从 canonical 路径读取责任源码，输出 `source-analysis.json` 与
+可读 `source-analysis.md`。Agent 人工复核仍只按 manifest 逐包进行。脚本结果是语义分析草稿，
+不是最终人工结论；但凡脚本能证明的对象和边必须结构化输出，凡证明不了的源端事实必须进入
+`analysis_blockers` 并被后续解决，不能只留在自然语言说明里，也不能伪装成可接受差异。
 
 标准命令：
 
@@ -40,7 +50,10 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/ana
 
 `prepare_conversion.py` 必须自动调用该脚本。若 `source-analysis.json` 缺失，或缺少 `params/state/computed/lifecycle/actions/requests/view_tree/lists/events/routes/platform_capabilities/cleanup/execution_edges/analysis_blockers/source_coverage` 任一顶层字段，分析层未通过。兼容旧产物时可以保留 `unresolved`，但最终交付不得把源端未知项留在 `unresolved`。
 
-Analyzer 默认只分析从入口沿 `dependency_graph` 可达的源码子图；组件入口额外纳入 `called-by` 调用方候选。收集层为了安全可能包含整个 feature 目录，Analyzer 不得把不可达的同目录页面或 demo 误算成当前入口行为。确需审计全部候选时，显式传 `--include-all-collected`，并在报告中标明这是候选全量视图，不是单入口运行图。
+Analyzer 默认只分析从入口沿 `dependency_graph` 可达的源码子图；组件入口额外纳入被选中的
+代表 `called-by` 调用方。整个 feature 只存在于候选索引，Analyzer 不得读取其 candidate-only
+原文或把不可达页面/demo 误算成当前入口行为。候选消歧必须按具体 symbol/source ID 定点提升边，
+不得用 `--include-all-collected` 之类的全量模式替代责任判定。
 
 ## 2. 通用分析模型
 
@@ -586,7 +599,9 @@ loading → Loading 区域
 
 ## 17. Analyzer 完成门禁
 
-- [ ] 已按顺序读取运行语义、分析规则、完整源码上下文和依赖图。
+- [ ] 已按阶段读取运行语义/分析规则、导航索引、依赖图和全部被分配的能力包。
+- [ ] `dependency_closure` 已到 fixed point；能力包全部在预算内、区间连续无遗漏，候选原文未混入。
+- [ ] `source-read-ledger.json` 能证明每个责任源码包已处理，且无变化源码没有重复注入。
 - [ ] source coverage 完整，或状态明确为 `incomplete-source`。
 - [ ] 所有参数都有类型、默认值、读取和使用位置。
 - [ ] 所有状态都有 owner、初值、读写点；computed 有依赖和消费者。

@@ -16,8 +16,10 @@
 | 验证 / Gate C | `delivery-validation.md` §校验顺序、Build 与运行证据、三步校验；`generation-gates.md` Gate C | 只有评分/报告时读 `conversion-audit.md` |
 | 恢复 / 自愈 | `pipeline-config.md` §状态与恢复、§自修复 | 按诊断关键词读取 pitfalls 对应条目 |
 
-`source-context.md`、`source-analysis.*`、dependency graph、mapping 和目标源码属于当前任务
-事实，不受 reference 延迟读取影响；进入对应阶段时必须完整审阅相关事实产物。
+`source-context.md` 是导航索引，不是源码全文。当前任务事实保存在 dependency graph、
+`source-analysis.*`、mapping 和目标源码等 canonical 产物中，但 Agent 不得因其属于任务事实就
+整文件注入：先读 `stage-resume.json` 和能力 manifest，再按当前 source ID/能力读取最多 64 KiB
+packet 或定点查询 JSON。只有当前门禁所需切片必须审阅，结论写回 canonical 后释放原文上下文。
 
 ## 大文档能力路由
 

@@ -91,16 +91,30 @@ python3 scripts/conversion_supervisor.py supervise \
 collector、AST/UI tree、语义分析、组件 inventory、IR 和 mapping 草稿。默认分析只消费
 `entry_reachable_source_files`；候选文件不得自动成为页面责任。
 
-- 低风险页面首轮收集 `4/2/160` 并自动扩容；中高风险直接从 `6/3/400` 开始。
+- Collector 采用“宽发现、准归责”：全项目/同 feature 命中只进入
+  `candidate_source_files` 轻量索引；只有从入口沿 import、同包真实使用、调用、继承、资源、
+  注册或代表调用点等有证据边可达的文件，才能进入 `entry_reachable_source_files`。
+- 页面责任前沿默认包含 feature 内完整可达实现和这些实现直接使用的第一层外部公开合同；外部
+  合同背后的私有传递依赖只做索引。Analyzer 发现页面可见副作用、错误/settle 时序、平台实现
+  或公开合同解释不了的行为时，按具体边提升并重跑闭包，不能永久忽略，也不能整棵 core 提升。
+- 低风险页面首轮收集 `4/2/160` 并自动扩容；中高风险直接从 `6/3/400` 开始。深度和文件数
+  是依赖图发现预算，不是 Agent 原文上下文预算；每轮必须跑到业务依赖闭包 fixed point。
 - 组件默认收集 `3/1/40` 且不自动扩容；契约边界必须明确复核。
 - 组件先发现全部调用点，再按 Attr/Event/ref/回调/条件和 Demo 覆盖自动排序，只有两个代表
-  调用点进入完整源码上下文；其余候选仅保留索引证据。
-- `source-context.md` 超过 2 MiB，或候选文件超过 `max(12, 入口可达文件 × 4)` 时写入
-  `collection_blockers` 并阻断 Gate A，不通过静默裁剪换取通过。
+  调用点被提升为入口责任并进入对应能力包；其余候选仅保留索引证据。
+- `source-context.md` 只是最多 16 KiB 的导航索引，不再承载 Kotlin 全文。入口责任源码由
+  `source-slices/manifest.json` 按能力/源码区间物化为最多 64 KiB 的包；大文件使用连续、无遗漏、
+  带行号和 hash 的区间拆分，禁止截断。候选多本身不阻断，候选原文被物化才阻断。
+- `context-budget.json` 记录峰值包大小，`source-read-ledger.json` 防止无变化源码重复注入，
+  `stage-resume.json` 在上下文压缩后只恢复当前阶段、未决 source ID 和包索引，不重读全量产物。
+  每次实际注入 packet 后用 `build_capability_slices.py --analysis <analysis.json> --mark-read <packet-id>`
+  写账；命令会先校验 collector/packet hash，源码未变时后续阶段复用结构化结论。
 - 全项目 Kotlin 符号索引默认缓存在 `/tmp/kuikly-to-miniapp/.cache/kotlin-index/`；项目文件
   manifest 或 collector 实现变化时自动失效。页面自动扩容必须复用同一内存索引。
 - collector 截断、依赖/资产/符号未解决、AST/UI 覆盖不足或 `analysis_blockers` 非空时，
   Gate A 必须阻断。
+- 依赖闭包未达到 fixed point、能力包未 ready、包超 64 KiB、候选原文混入或责任源码区间未完整
+  物化时，Gate A 必须阻断；不得靠提高上下文阈值通过。
 - 可见资源引用若经过 Kotlin 常量/getter，必须解析到终端 URL、icon key 或本地文件；静态符号
   仍停在 `asset_kind=other`，或本地资源没有唯一 `local_path` 时，Gate A 必须阻断。
 - Gate A 成功证据绑定 source analysis、collector、component inventory、validator 实现和输出 hash；
@@ -221,7 +235,8 @@ Kuikly `Frame.x/y` 直接读取，fixed 浮层不得重复扣除已排除在 `wi
 
 - 主线程一次扫描目标组件规范、Demo/路由和构建基线；worker 复用批次摘要。
 - 每个组件只处理入口、公开 Attr/Event/Controller/helper、明确 Demo 和最多两个代表调用点，
-  默认 `3/1/40`；命中上限或上下文超过 2 MiB 时先收窄确认依赖边。
+  默认 `3/1/40`；命中发现上限时先确认未展开边。原文仍只按责任图生成 64 KiB 能力包，
+  不因候选数量扩大 Agent 上下文。
 - worker 只写独占组件和 Demo，不运行完整 Gate C、报告或全应用 build。
 - 合并后由主线程执行目标隔离构建、共享路由校验和批次收口；只有用户明确要求发布回归时
   才运行全量 `build:weapp`。

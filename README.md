@@ -68,9 +68,13 @@ Kuikly attr 内多个 setter/组合方法命中同一布局属性时按调用顺
 复杂页面的 `planning-brief.json` 在固定抽样后仍可能因长 source ID、证据路径或调用点定位符
 超过 64 KiB；监督器会继续按稳定顺序缩减简报样本，完整事实仍保留在 canonical feature/component
 索引中供按 source ID 查询，不通过放宽 worker 输入上限解决。
-页面的完整 `source-context.md` 超过 2 MiB 时，收集器保留入口 feature 可达源码全文，将公共
-framework/跨业务依赖及反向调用方压缩为带绝对路径、声明行、依赖理由和重新读取规则的合同摘录；
-完整候选与依赖图继续保存在 `analysis.json`，语义分析仍从 canonical 路径读取真实源码。
+源码收集采用“宽发现、准归责、能力切片、闭环扩展”：同 feature/全项目命中先进入轻量候选
+索引，只有从入口沿可证明依赖边可达的文件才成为页面责任。`source-context.md` 固定为最多
+16 KiB 的导航索引；责任源码按能力生成最多 64 KiB 的 packet，超大文件用连续、带 hash 的
+源码区间无损拆分。每包分析结论写回 canonical JSON，发现新边再定点扩展到 dependency fixed
+point；候选原文混入、责任源码遗漏或包超预算都会被 Gate A 阻断。
+`context-budget.json` 和 `source-read-ledger.json` 记录预算/hash/实际读取，`stage-resume.json`
+让上下文压缩后只恢复当前阶段和未决 source ID，不重放全量源码、mapping 或历史对话。
 Collector 会把 Kotlin wildcard import 实际命中的声明记为已导入，且不会把 `Owner.Member` 的
 成员名再次当成裸跨包类型；语义分析按 Kuikly JSON `opt*` 合同补全无显式参数时的默认值，并将
 动态传给 `ImageUri.pageAssets/commonAssets` 的命名实参展开为逐资产原子义务。
@@ -103,7 +107,7 @@ Collector 会把 Kotlin wildcard import 实际命中的声明记为已导入，�
 | 类型 | 脚本 | 说明 |
 |---|---|---|
 | 主入口 | `create_pipeline_config.py`、`conversion_supervisor.py`、`run_conversion_pipeline.py`、`finalize_conversion_report.py` | 创建、监督、恢复和收口完整转换 |
-| 分析/规划 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py`、`enforce_generation_gates.py` | 生成源事实与 Gate A/B 证据 |
+| 分析/规划 | `prepare_conversion.py`、`analyze_kuikly_page.py`、`build_capability_slices.py`、`analyze_source_semantics.py`、`kotlin_ast_analyzer.py`、`enforce_generation_gates.py` | 生成候选/责任图、有界源码包、源事实与 Gate A/B 证据 |
 | 实现/集成 | `generate_taro_from_ir.py`、`sync_mapping_evidence.py`、`register_route.py` | 生成受支持合同并回填实现证据 |
 | 构建/Gate C | `validate_pre_delivery.py`、`validate_source_target_contracts.py`、`targeted_taro_build.py`、`validate_ui_source_target_matrix.py`、`enforce_delivery_gates.py` | 源码预检、集合语义/资源哈希、隔离构建及完整可达 WXML 指令校验、UI 矩阵反查与最终门禁 |
 | 可选工具 | `batch_pages.py`、`generate_miniapp_page.py`、`self_heal_loop.py` | 仅用于显式批量脚手架、旧中性 scaffold 或已注册确定性修复器 |

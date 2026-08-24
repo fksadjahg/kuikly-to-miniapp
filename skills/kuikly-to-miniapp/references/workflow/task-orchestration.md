@@ -151,8 +151,9 @@ source_id 结论或目标 diff）。首次无进展时中断并收窄为 impleme
    和直接可达合同依赖。首次采集统一使用
    `--max-depth 3 --max-external-depth 1 --max-files 40`。
    component 模式默认关闭自动扩容；只有主 agent 审核具体未展开边后才可显式开启。
-   命中 40 文件上限、上下文超过 2 MiB，或 candidate 明显多于 entry-reachable 时必须在
-   refine 前停止，按确认依赖边收窄；不得仅提高上限吞入整个 core、foundation 或 demos。
+   命中 40 文件发现上限时必须在 refine 前审核具体未展开边；candidate 明显多于
+   entry-reachable 只触发归责复核，不触发候选原文读取。worker 输入只含紧凑 brief 和当前
+   source ID 对应的 64 KiB 能力包；不得仅提高发现上限或吞入整个 core、foundation、demos。
 3. worker 只写独占组件目录和独占 Demo 页，并运行定向静态检查；不得启动全量 watch、
    全量构建、Gate C 或最终报告。
 4. 主 agent 合并共享 Demo 入口和路由，先跑语法/ESLint/render-scope/component-ui/路由

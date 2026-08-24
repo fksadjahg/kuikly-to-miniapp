@@ -38,6 +38,7 @@ COMPONENT_FAST_PATH_MAX_INTERACTION_FAMILIES = 6
 COMPONENT_FAST_PATH_MAX_ENTRY_UI_NODES = 80
 COMPONENT_FAST_PATH_MAX_PRESERVE_DEPENDENCIES = 6
 MAX_PARALLEL_SHARED_INPUT_BYTES = 64 * 1024
+MAX_STAGE_RESUME_BYTES = 16 * 1024
 
 
 def load_json(path: Path, default=None):
@@ -49,6 +50,95 @@ def load_json(path: Path, default=None):
 def save_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def write_stage_resume(
+    work_dir: Path,
+    status: str | None = None,
+    current_stage: str | None = None,
+    next_action=None,
+) -> Path:
+    """Persist a compact, context-compaction-safe continuation capsule."""
+    pipeline = load_json(work_dir / "pipeline-state.json", {})
+    supervisor = load_json(work_dir / "supervisor-state.json", {})
+    manifest = load_json(work_dir / "source-slices" / "manifest.json", {})
+    unresolved = load_json(work_dir / "unresolved-decisions.json", {})
+    plan = load_json(work_dir / "conversion-plan.json", {})
+    source_analysis_path = work_dir / "source-analysis.refined.json"
+    if not source_analysis_path.is_file():
+        source_analysis_path = work_dir / "source-analysis.json"
+    queue = as_list(plan.get("implementation_queue"))
+    packet_index = [
+        {
+            "packet_id": item.get("packet_id"),
+            "capability": item.get("capability"),
+            "bytes": item.get("bytes"),
+            "path": item.get("path"),
+        }
+        for item in as_list(manifest.get("packets"))
+    ]
+    capsule = {
+        "schema_version": 1,
+        "policy": (
+            "resume from this capsule; read only the current capability packet/source IDs; "
+            "never reload full source-context, analysis, mapping, or conversation history"
+        ),
+        "status": status or pipeline.get("status") or supervisor.get("status") or "prepared",
+        "current_stage": current_stage or pipeline.get("resume_from"),
+        "next_action": next_action if next_action is not None else supervisor.get("next_action"),
+        "canonical_artifacts": {
+            "collector": str(work_dir / "analysis.json"),
+            "source_analysis": str(source_analysis_path),
+            "capability_manifest": str(work_dir / "source-slices" / "manifest.json"),
+            "context_budget": str(work_dir / "context-budget.json"),
+            "read_ledger": str(work_dir / "source-read-ledger.json"),
+            "unresolved_decisions": str(work_dir / "unresolved-decisions.json"),
+            "conversion_plan": str(work_dir / "conversion-plan.json"),
+        },
+        "capability_packets": packet_index,
+        "unresolved_source_ids": [
+            item.get("source_id") or item.get("id")
+            for item in as_list(unresolved.get("items") or unresolved.get("decisions"))
+            if isinstance(item, dict)
+        ],
+        "implementation_source_ids": [
+            item.get("source_id") or item.get("id")
+            for item in queue
+            if isinstance(item, dict)
+        ],
+    }
+    path = work_dir / "stage-resume.json"
+    save_json(path, capsule)
+    # Keep the complete canonical indexes elsewhere and deterministically shrink
+    # only this restart capsule.
+    while path.stat().st_size > MAX_STAGE_RESUME_BYTES:
+        packets = capsule.get("capability_packets") or []
+        unresolved_ids = capsule.get("unresolved_source_ids") or []
+        implementation_ids = capsule.get("implementation_source_ids") or []
+        if packets:
+            capsule["capability_packet_count"] = len(packet_index)
+            capsule["capability_packets"] = packets[:-1]
+        elif implementation_ids:
+            capsule["implementation_source_id_count"] = len(
+                capsule.get("implementation_source_ids") or []
+            )
+            capsule["implementation_source_ids"] = implementation_ids[:-1]
+        elif unresolved_ids:
+            capsule["unresolved_source_id_count"] = len(
+                capsule.get("unresolved_source_ids") or []
+            )
+            capsule["unresolved_source_ids"] = unresolved_ids[:-1]
+        else:
+            capsule["next_action"] = {
+                "kind": "query-supervisor-state-on-demand",
+                "path": str(work_dir / "supervisor-state.json"),
+            }
+            save_json(path, capsule)
+            break
+        save_json(path, capsule)
+    if path.stat().st_size > MAX_STAGE_RESUME_BYTES:
+        raise SystemExit("stage-resume.json exceeds 16 KiB after deterministic compaction")
+    return path
 
 
 def as_list(value) -> list:
@@ -350,12 +440,16 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
     ]
     source_files = set()
     coverage = collector.get("coverage") or {}
-    for key in ("entry_reachable_source_files", "candidate_source_files", "collected_files"):
-        for value in as_list(coverage.get(key) or collector.get(key)):
-            if isinstance(value, str):
-                source_files.add(value)
-            elif isinstance(value, dict) and value.get("path"):
-                source_files.add(str(value["path"]))
+    source_items = (
+        as_list(collector.get("entry_reachable_source_files"))
+        or as_list(collector.get("source_files"))
+        or as_list(collector.get("collected_files"))
+    )
+    for value in source_items:
+        if isinstance(value, str):
+            source_files.add(value)
+        elif isinstance(value, dict) and value.get("path"):
+            source_files.add(str(value["path"]))
     interactions = [
         item for item in tiers
         if str(item.get("category") or item.get("kind") or "")
@@ -589,6 +683,7 @@ def build_task_graph(work_dir: Path, target: Path | None) -> dict:
         if previous_semantic == current_semantic and previous_graph.get("generated_at"):
             graph["generated_at"] = previous_graph["generated_at"]
     save_json(work_dir / "task-graph.json", graph)
+    write_stage_resume(work_dir, status="planning", current_stage="gate-ab")
     return graph
 
 
@@ -689,10 +784,16 @@ def supervise(config_path: Path, max_cycles: int) -> int:
             "resume_from": state.get("resume_from"),
         }
         ledger["cycles"].append(cycle_record)
+        write_stage_resume(
+            work_dir,
+            status=str(state.get("status") or "running"),
+            current_stage=state.get("resume_from"),
+        )
         if result.returncode == 0 and state.get("status") == "complete":
             ledger["status"] = "complete"
             ledger["next_action"] = None
             save_json(ledger_path, ledger)
+            write_stage_resume(work_dir, status="complete", current_stage="finalize", next_action=None)
             print(json.dumps({"status": "complete", "state": str(ledger_path)}, ensure_ascii=False))
             return 0
         stage_id = state.get("resume_from")
@@ -714,6 +815,12 @@ def supervise(config_path: Path, max_cycles: int) -> int:
                 ),
             }
             save_json(ledger_path, ledger)
+            write_stage_resume(
+                work_dir,
+                status=ledger["status"],
+                current_stage="gate-ab",
+                next_action=ledger["next_action"],
+            )
             print(json.dumps({
                 "status": ledger["status"],
                 "pending_tasks": [item.get("id") for item in pending],
@@ -750,6 +857,12 @@ def supervise(config_path: Path, max_cycles: int) -> int:
             ],
         }
         save_json(ledger_path, ledger)
+        write_stage_resume(
+            work_dir,
+            status=ledger["status"],
+            current_stage=stage_id,
+            next_action=ledger["next_action"],
+        )
         print(json.dumps({
             "status": ledger["status"],
             "issue": issue,

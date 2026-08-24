@@ -14,6 +14,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from conversion_supervisor import write_stage_resume
 from probe_conversion import build_probe
 
 
@@ -244,7 +245,10 @@ def write_summary(path, request, analysis, ir_path, source_analysis_path=None, s
         "",
         "- `conversion-request.json`: normalized user intent and safety boundaries.",
         "- `analysis.json`: source-oriented facts extracted from Kotlin.",
-        "- `source-context.md`: collected Kotlin sources; read completely.",
+        "- `source-context.md`: compact navigation index; do not treat it as a raw-source bundle.",
+        "- `source-slices/manifest.json`: bounded capability packets; read only the assigned packet/source IDs.",
+        "- `context-budget.json`: packet size, candidate-materialization and truncation gate evidence.",
+        "- `source-read-ledger.json`: hash-bound raw-source materialization/read ledger.",
         "- `source-analysis.json`: semantic source model with params, state, lifecycle, requests, UI, lists, capabilities, execution edges, and unresolved.",
         "- `source-analysis.md`: human-readable source analysis summary.",
         f"- `{ir_path.name}`: target-independent IR draft; enrich every unresolved relation.",
@@ -264,6 +268,10 @@ def write_summary(path, request, analysis, ir_path, source_analysis_path=None, s
         f"- Contract boundary review status: `{coverage.get('contract_boundary_review_status')}`",
         f"- Contract boundary leaves: `{coverage.get('contract_boundary_leaves', [])}`",
         f"- Dependency graph nodes/edges: `{len(analysis.get('dependency_graph', {}).get('nodes', []))}` / `{len(analysis.get('dependency_graph', {}).get('edges', []))}`",
+        f"- Dependency closure: `{coverage.get('dependency_closure', {}).get('status', 'unknown')}`",
+        f"- Candidate-only files: `{coverage.get('candidate_only_count', 0)}`",
+        f"- Capability context: `{coverage.get('capability_context', {}).get('status', 'missing')}`",
+        f"- Peak capability packet bytes: `{coverage.get('capability_context', {}).get('peak_packet_bytes', 'unknown')}`",
         f"- Source analysis: `{source_analysis_path or 'not generated'}`",
         f"- Source analysis status: `{source_analysis.get('analysis_status', 'unknown')}`",
         f"- Source analysis unresolved count: `{len(source_analysis.get('unresolved', []))}`",
@@ -391,6 +399,8 @@ def main():
             "auto_escalate": auto_escalate,
             "contract_boundaries_accepted": bool(args.accept_contract_boundaries),
             "index_cache": args.index_cache,
+            "context_policy": "wide-index-narrow-materialization",
+            "max_capability_packet_bytes": 64 * 1024,
         },
         "adaptive_pipeline": {
             "policy": probe["policy"],
@@ -433,6 +443,35 @@ def main():
     if args.index_cache:
         command.extend(["--index-cache", str(Path(args.index_cache).expanduser().resolve())])
     subprocess.run(command, check=True)
+    analysis = read_json(analysis_path)
+
+    # Raw source is never handed to an Agent as one giant bundle. Materialize
+    # entry-responsibility files into bounded, capability-scoped packets and
+    # persist budget/read-ledger evidence before structural/semantic analysis.
+    source_slices_dir = work_dir / "source-slices"
+    source_slice_manifest = source_slices_dir / "manifest.json"
+    context_budget_path = work_dir / "context-budget.json"
+    source_read_ledger_path = work_dir / "source-read-ledger.json"
+    subprocess.run(
+        [
+            sys.executable,
+            str(skill_root / "scripts" / "build_capability_slices.py"),
+            "--analysis",
+            str(analysis_path),
+            "--output-dir",
+            str(source_slices_dir),
+            "--manifest",
+            str(source_slice_manifest),
+            "--context-budget",
+            str(context_budget_path),
+            "--read-ledger",
+            str(source_read_ledger_path),
+            "--max-packet-bytes",
+            str(64 * 1024),
+            "--update-analysis",
+        ],
+        check=True,
+    )
     analysis = read_json(analysis_path)
 
     ast_path = work_dir / "kotlin-ast.json"
@@ -508,6 +547,15 @@ def main():
         work_dir / "mapping-inventory.draft.json",
         build_mapping_inventory(analysis, component_inventory),
     )
+    stage_resume_path = write_stage_resume(
+        work_dir,
+        status="prepared",
+        current_stage="prepare",
+        next_action={
+            "kind": "run-gate-ab",
+            "policy": "read unresolved source IDs and matching capability packets only",
+        },
+    )
     write_summary(work_dir / "README.md", request, analysis, ir_path, source_analysis_path, source_analysis)
 
     print(json.dumps({
@@ -517,6 +565,10 @@ def main():
         "reading_plan": str(reading_plan_path),
         "analysis": str(analysis_path),
         "source_analysis": str(source_analysis_path),
+        "source_slice_manifest": str(source_slice_manifest),
+        "context_budget": str(context_budget_path),
+        "source_read_ledger": str(source_read_ledger_path),
+        "stage_resume": str(stage_resume_path),
         "kotlin_ast": str(ast_path),
         "component_inventory": str(component_inventory_path),
         "interaction_contracts": str(interaction_contract_path),

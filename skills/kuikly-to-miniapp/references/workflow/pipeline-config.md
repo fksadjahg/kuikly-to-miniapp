@@ -53,6 +53,10 @@ python3 /Users/tangli/Desktop/wgcode/.codex/skills/kuikly-to-miniapp/scripts/cre
 - `task-graph.json`：复杂度指标、安全并行任务、私有输出和禁止写入边界；
 - `supervisor-state.json`：循环、标准问题签名、修复次数和下一 Codex repair task；
 - `pipeline-state.json`：仍是阶段恢复、指纹和终态事实源。
+- `source-slices/manifest.json`：入口责任源码按能力/连续区间生成的有界 packet 索引。
+- `context-budget.json` / `source-read-ledger.json`：上下文预算、源码 hash、包归属和实际读取账本。
+- `stage-resume.json`：最多 16 KiB 的压缩恢复胶囊；只含当前阶段、下一动作、未决 source ID、
+  能力包索引和 canonical 路径。上下文压缩后先读它，不重放整段对话或全量 JSON。
 - `gate-ab-checkpoints.json`：Gate A/B 内部 checkpoint 本轮 executed/reused 状态。
 - `unresolved-decisions.json`：Gate B 最小未决策增量，Agent 只消费其中 source IDs。
 - `implementation-receipt.json`：绑定当前 implementation queue hash；每个 source ID 记录
@@ -116,6 +120,9 @@ Build 证据必须绑定命令、cwd、源文件 hash、产物 hash、退出码�
 - `status=complete`：所有必需阶段和终态断言通过。
 
 恢复时只复用输入 hash、命令实现和产物均未变化的成功阶段；否则从最早失效阶段重跑。
+恢复某个未完成阶段时，只读取该阶段的未决 source ID 和对应 capability packet；如果源码 hash
+未变化，`source-read-ledger.json` 已记录的原文不得重复注入，直接复用已写入 canonical analysis
+的结构化事实。发现事实缺口时按具体依赖边退回 Collector，不能把全 feature 当作恢复上下文。
 上游阶段重新执行但 canonical 输出字节未变化时，不强制重跑输入仍相同的下游阶段。
 成功 checkpoint 只有在命令实现、全部输入、全部输出 hash 均一致时复用；失败结果永不复用。
 最终回复前必须运行 `assert_terminal_delivery.py`。只有 `complete`，或带完整阻断审计的

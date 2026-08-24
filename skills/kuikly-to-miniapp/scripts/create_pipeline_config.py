@@ -178,7 +178,11 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         ]
         gate_a_result = run_checkpoint(
             "gate-a", gate_a_command,
-            inputs=[analysis, work / "analysis.json", inventory],
+            inputs=[
+                analysis, work / "analysis.json", inventory,
+                work / "source-slices" / "manifest.json",
+                work / "context-budget.json", work / "source-read-ledger.json",
+            ],
             outputs=[work / "gate-a.json"], evidence_path=checkpoint_dir / "gate-a.json",
         )
         checkpoint_state["gate_a"] = "reused" if gate_a_result.reused else "executed"
@@ -250,7 +254,11 @@ def execute_stage(stage: str, meta_path: Path) -> None:
         ]
         if meta.get("source_kind") == "page" and ui_outline.exists():
             gate_args.extend(["--ui-outline", str(ui_outline)])
-        gate_b_inputs = [analysis, work / "analysis.json", mapping, interactions, inventory]
+        gate_b_inputs = [
+            analysis, work / "analysis.json", mapping, interactions, inventory,
+            work / "source-slices" / "manifest.json",
+            work / "context-budget.json", work / "source-read-ledger.json",
+        ]
         if ui_outline.exists():
             gate_b_inputs.append(ui_outline)
         gate_b_result = run_checkpoint(
@@ -649,11 +657,18 @@ def main() -> None:
         "stages": [
             {"id": "prepare", "command": stage("prepare"),
              "input_groups": {"analysis": [str(source)]},
-             "outputs": [str(work / "source-analysis.json"), str(work / "component-inventory.json")]},
+             "outputs": [
+                 str(work / "source-analysis.json"), str(work / "component-inventory.json"),
+                 str(work / "source-slices" / "manifest.json"),
+                 str(work / "context-budget.json"), str(work / "source-read-ledger.json"),
+                 str(work / "stage-resume.json"),
+             ]},
             {"id": "gate-ab", "command": stage("gate-ab"),
              "input_groups": {"analysis": [
                  str(work / "analysis.json"), str(work / "source-analysis.json"),
                  str(work / "component-inventory.json"), str(work / "parallel"),
+                 str(work / "source-slices" / "manifest.json"),
+                 str(work / "context-budget.json"), str(work / "source-read-ledger.json"),
                  str(work / "mapping-inventory.draft.json"),
                  str(work / "interaction-contracts.draft.json"),
                  str(work / "target-decisions.draft.json"), str(work / "ui-outline.json"),

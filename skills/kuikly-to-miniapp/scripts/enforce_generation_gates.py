@@ -282,6 +282,41 @@ def coverage_blockers(
                 f"coverage.unresolved_project_symbols still present ({len(unresolved_symbols)}); "
                 "resolve or classify before claiming full context"
             )
+
+    collection_model = str(
+        (collector_analysis or {}).get("collection_model")
+        or coverage.get("collection_model")
+        or ""
+    )
+    capability_context = coverage.get("capability_context") or {}
+    if collection_model.startswith("2.") or capability_context:
+        closure = coverage.get("dependency_closure") or {}
+        if closure.get("status") != "closed" or closure.get("fixed_point_reached") is not True:
+            failures.append(
+                "coverage.dependency_closure must reach a closed fixed point before planning"
+            )
+        if int(closure.get("unresolved_business_edge_count") or 0) != 0:
+            failures.append(
+                "coverage.dependency_closure still has unresolved business edges"
+            )
+        if capability_context.get("status") != "ready":
+            failures.append(
+                "coverage.capability_context must be ready; build bounded capability packets"
+            )
+        if capability_context.get("blockers"):
+            failures.append(
+                f"coverage.capability_context has {len(capability_context.get('blockers') or [])} blocker(s)"
+            )
+        if int(capability_context.get("candidate_only_materialized_count") or 0) != 0:
+            failures.append(
+                "candidate-only raw source was materialized into Agent capability context"
+            )
+        peak_bytes = int(capability_context.get("peak_packet_bytes") or 0)
+        max_bytes = int(capability_context.get("max_packet_bytes") or 0)
+        if not max_bytes or peak_bytes > max_bytes:
+            failures.append(
+                f"capability packet budget exceeded ({peak_bytes}/{max_bytes or 'missing'} bytes)"
+            )
     return failures
 
 
@@ -736,7 +771,7 @@ def evaluate(
         result["passed"] = True
         return result
 
-    if stage in {"collect", "plan", "generate"}:
+    if stage in {"collect", "analyze", "plan", "generate"}:
         failures = coverage_blockers(
             analysis,
             collector,
